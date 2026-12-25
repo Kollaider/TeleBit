@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeleBit — копирование сигналов на Bybit</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            ink: "#0b1220",
+            panel: "#121a2b",
+            line: "#243049",
+            accent: "#3dd68c",
+            warn: "#f5c542",
+            danger: "#f07178",
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    body { background: radial-gradient(1200px 600px at 10% -10%, #163024 0%, #0b1220 45%); }
+    .tab-btn.active { color: #3dd68c; border-color: #3dd68c; }
+    #log-console { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body class="min-h-screen text-slate-100">
+  <header class="border-b border-line/80 bg-ink/80 backdrop-blur sticky top-0 z-20">
+    <div class="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between gap-4">
+      <div>
+        <div class="text-xl font-semibold tracking-tight">TeleBit</div>
+        <div class="text-xs text-slate-400">Telegram → Grok → Bybit USDT Perpetual</div>
+      </div>
+      <div class="flex items-center gap-3 text-sm">
+        <span id="ws-dot" class="inline-block w-2.5 h-2.5 rounded-full bg-slate-500"></span>
+        <span id="ws-label" class="text-slate-400">нет связи</span>
+      </div>
+    </div>
+    <nav class="max-w-6xl mx-auto px-4 flex gap-2 pb-3">
+      <button class="tab-btn active px-4 py-2 border-b-2 border-transparent text-slate-300" data-tab="connections">Подключения</button>
+      <button class="tab-btn px-4 py-2 border-b-2 border-transparent text-slate-300" data-tab="settings">Торговые настройки</button>
+      <button class="tab-btn px-4 py-2 border-b-2 border-transparent text-slate-300" data-tab="dashboard">Дашборд и логи</button>
+    </nav>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+    <section id="tab-connections" class="tab-panel space-y-6">
+      <div class="grid md:grid-cols-2 gap-6">
+        <article class="bg-panel border border-line rounded-2xl p-5 space-y-4">
+          <h2 class="text-lg font-medium">Telegram</h2>
+          <p id="tg-status" class="text-sm text-slate-400">Статус: не подключено</p>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="text-xs text-slate-400">api_id
+              <input id="tg-api-id" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label class="text-xs text-slate-400">api_hash
+              <input id="tg-api-hash" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" placeholder="оставьте пустым, чтобы не менять" />
+            </label>
+          </div>
+          <button id="btn-save-tg-keys" class="px-3 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-sm">Сохранить ключи приложения</button>
+          <div id="qr-box" class="hidden flex flex-col items-center gap-2 py-2">
+            <img id="qr-image" alt="QR Telegram" class="w-52 h-52 bg-white rounded-lg p-2" />
+            <p class="text-xs text-slate-400">Отсканируйте код в Telegram: Настройки → Устройства → Подключить устройство</p>
+          </div>
+          <div id="pwd-box" class="hidden space-y-2">
+            <label class="text-xs text-slate-400">Облачный пароль (2FA)
+              <input id="tg-password" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <button id="btn-tg-password" class="px-3 py-2 rounded-lg bg-accent/90 text-ink text-sm font-medium">Отправить пароль</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button id="btn-tg-connect" class="px-3 py-2 rounded-lg bg-accent text-ink text-sm font-medium">Подключить Telegram</button>
+            <button id="btn-tg-logout" class="px-3 py-2 rounded-lg bg-slate-700 text-sm">Завершить сессию (Logout)</button>
+            <button id="btn-tg-delete" class="px-3 py-2 rounded-lg bg-danger/20 text-danger text-sm">Удалить файл сессии</button>
+          </div>
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="text-sm font-medium">Каналы для прослушивания</h3>
+              <button id="btn-refresh-dialogs" class="text-xs text-accent">Обновить список</button>
+            </div>
+            <div id="channel-list" class="max-h-64 overflow-auto space-y-1 text-sm border border-line rounded-lg p-2 bg-ink/50">
+              <p class="text-slate-500 text-xs">Подключите Telegram, чтобы загрузить каналы.</p>
+            </div>
+            <button id="btn-save-channels" class="mt-3 px-3 py-2 rounded-lg bg-slate-700 text-sm">Сохранить выбранные каналы</button>
+          </div>
+        </article>
+
+        <article class="bg-panel border border-line rounded-2xl p-5 space-y-4">
+          <h2 class="text-lg font-medium">Bybit API</h2>
+          <p id="bybit-status" class="text-sm text-slate-400">Статус: ключи не проверены</p>
+          <label class="text-xs text-slate-400 block">API Key
+            <input id="bybit-key" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" placeholder="оставьте пустым, чтобы взять сохранённый" />
+          </label>
+          <label class="text-xs text-slate-400 block">API Secret
+            <input id="bybit-secret" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+          </label>
+          <label class="flex items-center gap-2 text-sm">
+            <input id="bybit-demo" type="checkbox" checked class="accent-emerald-400" />
+            Демо-счёт (снимите галочку для реального Mainnet)
+          </label>
+          <button id="btn-bybit-connect" class="px-3 py-2 rounded-lg bg-accent text-ink text-sm font-medium">Сохранить и проверить подключение</button>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="tab-panel hidden">
+      <article class="bg-panel border border-line rounded-2xl p-5 space-y-4 max-w-3xl">
+        <h2 class="text-lg font-medium">Grok / риск-менеджмент</h2>
+        <label class="text-xs text-slate-400 block">XAI_API_KEY
+          <input id="xai-key" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" placeholder="оставьте пустым, чтобы не менять" />
+        </label>
+        <label class="text-xs text-slate-400 block">Модель
+          <select id="grok-model" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm">
+            <option>grok-3-mini</option>
+            <option>grok-2-latest</option>
+            <option>grok-4.3</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2 text-sm">
+          <input id="llm-enabled" type="checkbox" checked class="accent-emerald-400" />
+          Включить разбор через Grok
+        </label>
+        <div class="grid md:grid-cols-2 gap-3">
+          <label class="text-xs text-slate-400">Режим объёма
+            <select id="risk-mode" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm">
+              <option value="usdt">Фиксированный USDT</option>
+              <option value="percent">% от депозита</option>
+            </select>
+          </label>
+          <label class="text-xs text-slate-400">Плечо
+            <input id="leverage" type="number" min="1" max="100" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+          </label>
+          <label class="text-xs text-slate-400">Объём, USDT
+            <input id="risk-usdt" type="number" step="0.1" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+          </label>
+          <label class="text-xs text-slate-400">Риск, % депозита
+            <input id="risk-percent" type="number" step="0.1" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+          </label>
+        </div>
+        <div class="border-t border-line pt-4 space-y-3">
+          <label class="flex items-center gap-2 text-sm">
+            <input id="be-enabled" type="checkbox" class="accent-emerald-400" />
+            Включить безубыток
+          </label>
+          <label class="text-xs text-slate-400 block">Триггер
+            <select id="be-trigger" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm">
+              <option value="tp1">После достижения TP1</option>
+              <option value="percent">После +X% движения цены</option>
+            </select>
+          </label>
+          <div class="grid md:grid-cols-2 gap-3">
+            <label class="text-xs text-slate-400">Триггер, %
+              <input id="be-trigger-pct" type="number" step="0.1" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label class="text-xs text-slate-400">Отступ от входа, %
+              <input id="be-offset" type="number" step="0.01" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" />
+            </label>
+          </div>
+        </div>
+        <div class="flex gap-2">
+          <button id="btn-save-settings" class="px-3 py-2 rounded-lg bg-accent text-ink text-sm font-medium">Сохранить настройки</button>
+          <button id="btn-probe-llm" class="px-3 py-2 rounded-lg bg-slate-700 text-sm">Проверить Grok</button>
+        </div>
+        <p id="settings-msg" class="text-sm text-slate-400"></p>
+      </article>
+    </section>
+
+    <section id="tab-dashboard" class="tab-panel hidden space-y-6">
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div class="bg-panel border border-line rounded-2xl p-4">
+          <div class="text-xs text-slate-400">Всего сигналов</div>
+          <div id="stat-signals" class="text-2xl font-semibold mt-1">0</div>
+        </div>
+        <div class="bg-panel border border-line rounded-2xl p-4">
+          <div class="text-xs text-slate-400">Открытых позиций</div>
+          <div id="stat-open" class="text-2xl font-semibold mt-1">0</div>
+        </div>
+        <div class="bg-panel border border-line rounded-2xl p-4">
+          <div class="text-xs text-slate-400">Общий PnL, USDT</div>
+          <div id="stat-pnl" class="text-2xl font-semibold mt-1">0</div>
+        </div>
+        <div class="bg-panel border border-line rounded-2xl p-4">
+          <div class="text-xs text-slate-400">Winrate</div>
+          <div id="stat-winrate" class="text-2xl font-semibold mt-1">0%</div>
+        </div>
+      </div>
+      <article class="bg-panel border border-line rounded-2xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-line text-sm font-medium">Последние сигналы и сделки</div>
+        <div class="overflow-auto">
+          <table class="w-full text-sm">
+            <thead class="text-slate-400 text-xs">
+              <tr>
+                <th class="text-left px-4 py-2">Время</th>
+                <th class="text-left px-4 py-2">Тикер</th>
+                <th class="text-left px-4 py-2">Сторона</th>
+                <th class="text-left px-4 py-2">Действие</th>
+                <th class="text-left px-4 py-2">Статус</th>
+              </tr>
+            </thead>
+            <tbody id="signals-body">
+              <tr><td colspan="5" class="px-4 py-6 text-slate-500">Сигналов пока нет.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <article class="bg-panel border border-line rounded-2xl overflow-hidden">
+      <div class="px-4 py-3 border-b border-line text-sm font-medium">Живая консоль</div>
+      <pre id="log-console" class="h-56 overflow-auto px-4 py-3 text-xs text-slate-300 whitespace-pre-wrap"></pre>
+    </article>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

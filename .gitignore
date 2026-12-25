@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets and local runtime
+.env
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/secret.key
+data/sessions/
+data/run/
+*.session
+*.session-journal
+
+# Local Telegram exports
+data copy/
+
+# Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+*.local
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/

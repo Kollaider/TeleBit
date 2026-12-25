@@ -1,0 +1,23 @@
+[project]
+name = "telebit"
+version = "0.1.0"
+description = "Локальный копировщик сигналов Telegram на Bybit USDT Perpetual"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "telethon>=1.38",
+  "pybit>=5.8",
+  "openai>=1.50",
+  "aiosqlite>=0.20",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "qrcode[pil]>=8.0",
+  "cryptography>=43.0",
+  "python-dotenv>=1.0",
+  "pillow>=10.4",
+  "python-multipart>=0.0.12",
+]
+
+[tool.uv]
+package = false

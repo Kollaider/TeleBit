@@ -1,0 +1,23 @@
+---
+description: Trading terminal UI and design system rules for TeleBit
+alwaysApply: true
+---
+
+# UI & Design System Rules (Trading Terminal Style)
+
+- Используй исключительно компоненты из `shadcn/ui` (через установленный shadcn MCP) и иконки `lucide-react`.
+- **Цветовая палитра:** Строгая темная тема (Dark Mode по умолчанию). Фон — глубокий графитовый (`bg-zinc-950`), карточки — `bg-zinc-900/50` с тонкими границами `border-zinc-800` (1px), без тяжелых теней.
+- **Акценты:** Только функциональные цвета — изумрудный (`emerald-500`) для Long / прибыли / статуса «Подключено», алый (`rose-500`) для Short / убытка / ошибок, нейтральный белый/серый для основных кнопок и контролов.
+- **Типографика для цифр:** Все цены, балансы, объемы, проценты PnL и время в логах должны использовать класс `font-mono tabular-nums`, чтобы цифры не «прыгали» при обновлении в реальном времени.
+- **Плотность интерфейса:** Компактные отступы (`p-4`, `gap-3`), стиль профессионального SaaS / терминала, без лишних декоративных иллюстраций и больших пустых пространств.
+
+## Примеры
+
+```tsx
+// PnL / цена
+<span className="font-mono tabular-nums text-emerald-500">+1.24%</span>
+<span className="font-mono tabular-nums text-rose-500">-0.38%</span>
+
+// Карточка терминала
+<Card className="border-zinc-800 bg-zinc-900/50 p-4 shadow-none">
+```

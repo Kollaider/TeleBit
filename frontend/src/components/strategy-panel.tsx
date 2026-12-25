@@ -1,0 +1,174 @@
+import { useEffect, useState } from "react"
+
+import { api } from "@/lib/api"
+import type { PublicSettings } from "@/lib/types"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+
+export function StrategyPanel({
+  settings,
+  onRefresh,
+}: {
+  settings: PublicSettings | null
+  onRefresh: () => Promise<void>
+}) {
+  const [form, setForm] = useState({
+    xai_api_key: "",
+    grok_model: "grok-3-mini",
+    llm_enabled: true,
+    risk_mode: "usdt",
+    risk_usdt: 10,
+    risk_percent: 1,
+    leverage: 10,
+    breakeven_enabled: true,
+    breakeven_trigger: "tp1",
+    breakeven_trigger_percent: 1,
+    breakeven_offset_percent: 0.05,
+  })
+  const [message, setMessage] = useState("")
+
+  useEffect(() => {
+    if (!settings) return
+    setForm((prev) => ({
+      ...prev,
+      grok_model: settings.grok_model,
+      llm_enabled: settings.llm_enabled,
+      risk_mode: settings.risk_mode,
+      risk_usdt: settings.risk_usdt,
+      risk_percent: settings.risk_percent,
+      leverage: settings.leverage,
+      breakeven_enabled: settings.breakeven_enabled,
+      breakeven_trigger: settings.breakeven_trigger,
+      breakeven_trigger_percent: settings.breakeven_trigger_percent,
+      breakeven_offset_percent: settings.breakeven_offset_percent,
+    }))
+  }, [settings])
+
+  return (
+    <div className="px-4 lg:px-6">
+      <Card className="max-w-3xl border-zinc-800 bg-zinc-900/50 shadow-none">
+        <CardHeader>
+          <CardTitle>Стратегия и безубыток</CardTitle>
+          <CardDescription>Риск на сделку и перевод в БУ</CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-3">
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-1.5">
+              <Label>Режим объёма</Label>
+              <Select
+                value={form.risk_mode}
+                onValueChange={(value) => setForm({ ...form, risk_mode: value })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="usdt">Фиксированный USDT</SelectItem>
+                  <SelectItem value="percent">% депозита</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label>Плечо</Label>
+              <Input
+                type="number"
+                className="font-mono tabular-nums"
+                value={form.leverage}
+                onChange={(e) => setForm({ ...form, leverage: Number(e.target.value) })}
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label>Объём, USDT</Label>
+              <Input
+                type="number"
+                className="font-mono tabular-nums"
+                value={form.risk_usdt}
+                onChange={(e) => setForm({ ...form, risk_usdt: Number(e.target.value) })}
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label>Риск, %</Label>
+              <Input
+                type="number"
+                className="font-mono tabular-nums"
+                value={form.risk_percent}
+                onChange={(e) => setForm({ ...form, risk_percent: Number(e.target.value) })}
+              />
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <Switch
+              checked={form.breakeven_enabled}
+              onCheckedChange={(value) => setForm({ ...form, breakeven_enabled: value })}
+            />
+            Включить безубыток
+          </label>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-1.5">
+              <Label>Триггер</Label>
+              <Select
+                value={form.breakeven_trigger}
+                onValueChange={(value) => setForm({ ...form, breakeven_trigger: value })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="tp1">После TP1</SelectItem>
+                  <SelectItem value="percent">После +X%</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label>Отступ, %</Label>
+              <Input
+                type="number"
+                className="font-mono tabular-nums"
+                value={form.breakeven_offset_percent}
+                onChange={(e) =>
+                  setForm({ ...form, breakeven_offset_percent: Number(e.target.value) })
+                }
+              />
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <Button
+              onClick={async () => {
+                try {
+                  await api("/api/settings", {
+                    method: "POST",
+                    body: JSON.stringify(form),
+                  })
+                  setForm({ ...form, xai_api_key: "" })
+                  await onRefresh()
+                  setMessage("Настройки сохранены.")
+                } catch (err) {
+                  setMessage(err instanceof Error ? err.message : String(err))
+                }
+              }}
+            >
+              Сохранить
+            </Button>
+          </div>
+          {message ? <p className="text-sm text-muted-foreground">{message}</p> : null}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}
