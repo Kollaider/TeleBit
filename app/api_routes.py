@@ -11,6 +11,7 @@ from app.backtester import get_run_progress, load_trade_klines, start_backtest_r
 from app.bybit_trader import bybit_trader
 from app.channel_profiler import _ensure_parser_schema, analyze_channel_history, profile_from_dict
 from app.config import GROK_MODELS
+from app.version import APP_VERSION
 from app.database import db
 from app.models import (
     BacktestRunIn,
@@ -48,6 +49,7 @@ async def api_status():
         "channels": await db.list_channels(),
         "signals": await db.list_recent_signals(),
         "logs": await db.recent_logs(),
+        "version": APP_VERSION,
     }
 
 

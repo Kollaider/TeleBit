@@ -7,14 +7,18 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Корень проекта: каталог, из которого запускается uvicorn.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from runtime_paths import app_root
+
+# Корень поставки: исходники в разработке или каталог рядом с TeleBit.exe.
+PROJECT_ROOT = app_root()
 DATA_DIR = PROJECT_ROOT / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 DB_PATH = DATA_DIR / "telebit.db"
 KLINES_DB_PATH = DATA_DIR / "klines.db"
 SECRET_KEY_PATH = DATA_DIR / "secret.key"
 STATIC_DIR = PROJECT_ROOT / "static"
+UI_DIR = PROJECT_ROOT / "ui"
+FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 SESSION_STEM = "telebit"
 
 DEFAULT_HOST = "127.0.0.1"
@@ -34,6 +38,14 @@ def ensure_data_dirs() -> None:
     """Создаёт каталоги данных при первом запуске."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def ui_dir() -> Path:
+    """Собранный React UI, иначе legacy static для режима разработки API."""
+    for candidate in (UI_DIR, FRONTEND_DIST_DIR, STATIC_DIR):
+        if (candidate / "index.html").is_file():
+            return candidate
+    return STATIC_DIR
 
 
 def env_telegram_api_id() -> str:

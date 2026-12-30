@@ -53,11 +53,13 @@ export function AppSidebar({
   active,
   onNavigate,
   account,
+  version,
   ...props
 }: React.ComponentProps<typeof Sidebar> & {
   active: SectionId
   onNavigate: (id: SectionId) => void
   account: string
+  version?: string
 }) {
   return (
     <Sidebar collapsible="icon" {...props}>
@@ -70,6 +72,11 @@ export function AppSidebar({
             >
               <TerminalIcon className="size-5!" />
               <span className="text-base font-semibold">TeleBit</span>
+              {version ? (
+                <span className="ml-auto font-mono text-xs tabular-nums text-zinc-500 group-data-[collapsible=icon]:hidden">
+                  {version}
+                </span>
+              ) : null}
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>

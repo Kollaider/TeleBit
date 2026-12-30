@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react"
+import { useEffect, useMemo, useState, type CSSProperties } from "react"
 
 import { AssetsPanel } from "@/components/assets-panel"
 import { PositionsPanel } from "@/components/positions-panel"
@@ -13,7 +13,11 @@ import { SiteHeader } from "@/components/site-header"
 import { StrategyPanel } from "@/components/strategy-panel"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { useTelebit } from "@/hooks/use-telebit"
+import { ActivationScreen } from "@/licensing/activation-screen"
+import { fetchLicenseStatus } from "@/licensing/license-api"
+import type { LicenseStatus } from "@/licensing/types"
 import type { SectionId } from "@/lib/types"
+import { FALLBACK_VERSION, fetchAppVersion } from "@/lib/version"
 
 const TITLES: Record<SectionId, string> = {
   dashboard: "Дашборд",
@@ -23,7 +27,13 @@ const TITLES: Record<SectionId, string> = {
   logs: "Логи",
 }
 
-function App() {
+function TerminalApp({
+  license,
+  version,
+}: {
+  license: LicenseStatus
+  version: string
+}) {
   const [section, setSection] = useState<SectionId>("dashboard")
   const state = useTelebit()
   const title = useMemo(() => TITLES[section], [section])
@@ -42,9 +52,15 @@ function App() {
         active={section}
         onNavigate={setSection}
         account={state.telegram?.account || ""}
+        version={version}
       />
       <SidebarInset className="bg-zinc-950">
-        <SiteHeader title={title} online={state.online} />
+        <SiteHeader
+          title={title}
+          online={state.online}
+          licenseId={license.license_id}
+          version={version}
+        />
         <div className="flex flex-1 flex-col">
           <div className="@container/main flex flex-1 flex-col gap-2">
             <div className="flex flex-col gap-3 py-4 md:gap-4">
@@ -97,6 +113,61 @@ function App() {
       </SidebarInset>
     </SidebarProvider>
   )
+}
+
+function App() {
+  const [license, setLicense] = useState<LicenseStatus | null>(null)
+  const [version, setVersion] = useState(FALLBACK_VERSION)
+  const [error, setError] = useState("")
+  const [ready, setReady] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([
+      fetchLicenseStatus(),
+      fetchAppVersion().catch(() => ({ name: "TeleBit", version: FALLBACK_VERSION })),
+    ])
+      .then(([status, meta]) => {
+        if (cancelled) return
+        setLicense(status)
+        setVersion(meta.version || FALLBACK_VERSION)
+        setError("")
+        setReady(true)
+      })
+      .catch((err: Error) => {
+        if (cancelled) return
+        setError(err.message)
+        setReady(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    document.title = `TeleBit ${version}`
+  }, [version])
+
+  if (!ready) {
+    return (
+      <div className="flex min-h-svh items-center justify-center bg-zinc-950 text-sm text-zinc-400">
+        Проверка лицензии…
+      </div>
+    )
+  }
+
+  if (!license?.active) {
+    return (
+      <ActivationScreen
+        status={license}
+        error={error}
+        version={version}
+        onActivated={setLicense}
+      />
+    )
+  }
+
+  return <TerminalApp license={license} version={version} />
 }
 
 export default App

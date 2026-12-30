@@ -125,6 +125,12 @@ export interface StatusResponse {
   channels: ChannelRow[]
   signals: SignalRow[]
   logs: LogRow[]
+  version?: string
+}
+
+export interface AppVersion {
+  name: string
+  version: string
 }
 
 export interface DashboardResponse {

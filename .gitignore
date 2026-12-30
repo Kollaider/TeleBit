@@ -12,8 +12,12 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/secret.key
+data/license.dat
+/TB-*.dat
 data/sessions/
 data/run/
+licensing/keys/private.pem
+licensing/issuer/journal.jsonl
 *.session
 *.session-journal
 
@@ -26,6 +30,11 @@ frontend/node_modules/
 frontend/dist/
 frontend/dist-ssr/
 *.local
+
+# Packaged distribution
+dist/
+build/
+ui/
 
 # OS / editor
 .DS_Store
