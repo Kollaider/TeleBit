@@ -7,7 +7,7 @@ import json
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from app.ai_parser import probe_llm
-from app.backtester import start_backtest_run
+from app.backtester import get_run_progress, load_trade_klines, start_backtest_run
 from app.bybit_trader import bybit_trader
 from app.channel_profiler import _ensure_parser_schema, analyze_channel_history, profile_from_dict
 from app.config import GROK_MODELS
@@ -15,6 +15,7 @@ from app.database import db
 from app.models import (
     BacktestRunIn,
     BybitKeysIn,
+    ChannelAddIn,
     ChannelProfileIn,
     ChannelSelectionIn,
     TelegramKeysIn,
@@ -28,13 +29,21 @@ from app.ws_hub import hub
 router = APIRouter()
 
 
+async def _live_stats() -> dict:
+    stats = await db.dashboard_stats()
+    bybit = await bybit_trader.status()
+    if bybit.get("connected"):
+        stats["open_positions"] = len(bybit.get("positions") or [])
+    return stats
+
+
 @router.get("/api/status")
 async def api_status():
     return {
         "telegram": telegram_worker.snapshot(),
         "bybit": await bybit_trader.status(),
         "settings": await db.public_settings(),
-        "stats": await db.dashboard_stats(),
+        "stats": await _live_stats(),
         "grok_models": list(GROK_MODELS),
         "channels": await db.list_channels(),
         "signals": await db.list_recent_signals(),
@@ -107,9 +116,36 @@ async def telegram_save_channels(body: ChannelSelectionIn):
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.post("/api/telegram/channels/add")
+async def telegram_add_channel(body: ChannelAddIn):
+    try:
+        channel = await telegram_worker.add_channel(body.query)
+        return {"channel": channel, "channels": await db.list_channels()}
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/api/telegram/channels/{channel_id}")
+async def telegram_remove_channel(channel_id: str):
+    try:
+        rows = await telegram_worker.remove_channel(channel_id)
+        return {"channels": rows}
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/api/bybit/assets")
 async def bybit_assets():
     return await bybit_trader.assets()
+
+
+@router.post("/api/bybit/positions/{symbol}/close")
+async def bybit_close_position(symbol: str):
+    try:
+        result = await bybit_trader.close_symbol(symbol.upper())
+        return {"ok": True, "result": result, "positions": await bybit_trader.positions()}
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.post("/api/bybit/connect")
@@ -155,7 +191,7 @@ async def probe_settings_llm():
 @router.get("/api/dashboard")
 async def dashboard():
     return {
-        "stats": await db.dashboard_stats(),
+        "stats": await _live_stats(),
         "signals": await db.list_recent_signals(),
         "logs": await db.recent_logs(),
     }
@@ -320,6 +356,14 @@ async def backtest_run(body: BacktestRunIn):
     return {"run_id": run_id, "status": "queued"}
 
 
+@router.get("/api/backtest/{run_id}/trades/{msg_id}/klines")
+async def backtest_trade_klines(run_id: str, msg_id: int):
+    try:
+        return await load_trade_klines(run_id, msg_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 @router.get("/api/backtest/{run_id}")
 async def backtest_status(run_id: str):
     row = await db.get_backtest_run(run_id)
@@ -332,6 +376,7 @@ async def backtest_status(run_id: str):
         "params": row.get("params") or {},
         "result": row.get("result"),
         "error": row.get("error"),
+        "progress": get_run_progress(run_id),
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
     }
@@ -367,7 +412,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 "payload": {
                     "telegram": telegram_worker.snapshot(),
                     "bybit": await bybit_trader.status(),
-                    "stats": await db.dashboard_stats(),
+                    "stats": await _live_stats(),
                 },
             }
         )

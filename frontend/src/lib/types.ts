@@ -29,6 +29,18 @@ export interface BybitAssets {
   coins: BybitCoin[]
 }
 
+export interface BybitPosition {
+  symbol: string
+  side: string
+  size: number
+  avg_price: number
+  mark_price: number
+  leverage: string
+  unrealised_pnl: number
+  stop_loss: string
+  take_profit: string
+}
+
 export interface BybitStatus {
   connected: boolean
   demo: boolean
@@ -37,6 +49,7 @@ export interface BybitStatus {
   api_key_mask: string
   api_key_set: boolean
   assets?: BybitAssets
+  positions?: BybitPosition[]
 }
 
 export interface PublicSettings {
@@ -67,6 +80,9 @@ export interface DashboardStats {
   total_signals: number
   open_positions: number
   pnl_usdt: number
+  pnl_today?: number
+  pnl_week?: number
+  pnl_month?: number
   winrate: number
 }
 
@@ -142,6 +158,20 @@ export interface ChannelProfile {
   updated_at: string
 }
 
+export interface BacktestTradeEvent {
+  kind: string
+  ts: number | null
+  price: number | null
+  note: string
+}
+
+export interface BacktestChannelUpdate {
+  msg_id: number
+  ts: number
+  text: string
+  kind: string
+}
+
 export interface BacktestTrade {
   msg_id: number
   signal_ts: number
@@ -149,9 +179,29 @@ export interface BacktestTrade {
   side: string
   entry_price: number | null
   exit_price: number | null
+  entry_ts?: number | null
+  exit_ts?: number | null
   exit_reason: string
   pnl_pct: number
   status: string
+  text?: string
+  stop?: number | null
+  take_profits?: number[]
+  entry_from?: number | null
+  entry_to?: number | null
+  events?: BacktestTradeEvent[]
+  channel_updates?: BacktestChannelUpdate[]
+  compare?: "match" | "mismatch" | "unknown" | string
+  hits?: string[]
+}
+
+export interface BacktestCandle {
+  ts: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
 }
 
 export interface BacktestResult {
@@ -178,6 +228,8 @@ export interface KlinesProgress {
   written?: number
   missing?: number
   done?: number
+  index?: number
+  total?: number
 }
 
 export interface BacktestProgress {
@@ -186,4 +238,8 @@ export interface BacktestProgress {
   pct?: number
   symbol?: string
   error?: string
+  index?: number
+  total?: number
+  missing?: number
+  done?: number
 }

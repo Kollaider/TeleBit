@@ -1,34 +1,69 @@
-"""Обёртка над pybit: проверка ключей и заглушки торговых действий."""
+"""Исполнение сигналов на Bybit Unified: демо или mainnet."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import uuid
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any
 
 from pybit.unified_trading import HTTP
 
 from app.database import db, utc_now
 from app.models import ParsedSignal
+from app.validate import entry_anchor
 from app.ws_hub import hub
 
 log = logging.getLogger("telebit")
 
+_OPEN_STATUSES = {"executed", "recognized", "breakeven", "pending"}
+
+
+def round_step(value: float, step: str | float, *, down: bool = True) -> str:
+    step_d = Decimal(str(step or "0.001"))
+    if step_d <= 0:
+        step_d = Decimal("0.001")
+    value_d = Decimal(str(value))
+    units = (value_d / step_d).to_integral_value(rounding=ROUND_DOWN if down else ROUND_HALF_UP)
+    return format(units * step_d, "f")
+
+
+def margin_usdt(settings: dict[str, Any]) -> float:
+    if settings.get("risk_mode", "percent") == "percent":
+        balance = float(settings.get("bybit_balance_usdt") or 0)
+        percent = float(settings.get("risk_percent") or 1)
+        return max(0.0, balance * percent / 100.0)
+    return max(0.0, float(settings.get("risk_usdt") or 10))
+
 
 class BybitTrader:
-    """Реальная проверка баланса и каркас исполнения сделок."""
+    """Проверка ключей, выставление ордеров и сопровождение позиций."""
+
+    def __init__(self) -> None:
+        self._monitor_task: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
 
     def _client(self, api_key: str, api_secret: str, demo: bool) -> HTTP:
-        # Демо-счёт Bybit создаётся на основном сайте и ходит на api-demo.bybit.com.
         return HTTP(testnet=False, demo=demo, api_key=api_key, api_secret=api_secret)
 
+    async def _creds(self) -> tuple[str, str, bool]:
+        settings = await db.public_settings()
+        key = await db.get_setting("bybit_api_key")
+        secret = await db.get_setting("bybit_api_secret")
+        if not settings["bybit_connected"] or not key or not secret:
+            raise RuntimeError("Bybit не подключён")
+        return key, secret, bool(settings["bybit_demo"])
+
+    def _ok(self, response: dict[str, Any], action: str) -> dict[str, Any]:
+        if int(response.get("retCode", -1)) != 0:
+            raise RuntimeError(f"{action}: {response.get('retMsg') or response}")
+        return response.get("result") or {}
+
     async def check_and_save(self, api_key: str, api_secret: str, demo: bool) -> dict[str, Any]:
-        """Сохраняет ключи и делает тестовый get_wallet_balance."""
         key = api_key.strip()
         secret = api_secret.strip()
         if not key or not secret:
-            # Пустые поля: берём уже сохранённые ключи.
             key = key or await db.get_setting("bybit_api_key")
             secret = secret or await db.get_setting("bybit_api_secret")
         if not key or not secret:
@@ -51,9 +86,6 @@ class BybitTrader:
             "assets": assets,
         }
 
-    def _fetch_usdt_balance(self, api_key: str, api_secret: str, demo: bool) -> float:
-        return float(self._fetch_assets(api_key, api_secret, demo).get("usdt") or 0)
-
     def _fetch_assets(self, api_key: str, api_secret: str, demo: bool) -> dict[str, Any]:
         client = self._client(api_key, api_secret, demo)
         response = client.get_wallet_balance(accountType="UNIFIED")
@@ -71,14 +103,7 @@ class BybitTrader:
                 continue
             if name == "USDT":
                 usdt = wallet
-            coins.append(
-                {
-                    "coin": name,
-                    "wallet": wallet,
-                    "equity": equity,
-                    "usd": usd,
-                }
-            )
+            coins.append({"coin": name, "wallet": wallet, "equity": equity, "usd": usd})
         if usdt == 0 and account.get("totalWalletBalance") not in (None, ""):
             usdt = float(account.get("totalWalletBalance") or 0)
         coins.sort(key=lambda row: float(row.get("usd") or 0), reverse=True)
@@ -89,6 +114,30 @@ class BybitTrader:
             "usdt": usdt,
             "coins": coins,
         }
+
+    def _fetch_positions(self, api_key: str, api_secret: str, demo: bool) -> list[dict[str, Any]]:
+        client = self._client(api_key, api_secret, demo)
+        response = client.get_positions(category="linear", settleCoin="USDT")
+        result = self._ok(response, "Позиции")
+        rows = []
+        for item in result.get("list") or []:
+            size = float(item.get("size") or 0)
+            if size <= 0:
+                continue
+            rows.append(
+                {
+                    "symbol": str(item.get("symbol") or ""),
+                    "side": str(item.get("side") or ""),
+                    "size": size,
+                    "avg_price": float(item.get("avgPrice") or 0),
+                    "mark_price": float(item.get("markPrice") or 0),
+                    "leverage": str(item.get("leverage") or ""),
+                    "unrealised_pnl": float(item.get("unrealisedPnl") or 0),
+                    "stop_loss": item.get("stopLoss") or "",
+                    "take_profit": item.get("takeProfit") or "",
+                }
+            )
+        return rows
 
     async def assets(self) -> dict[str, Any]:
         settings = await db.public_settings()
@@ -113,9 +162,24 @@ class BybitTrader:
         await db.set_setting("bybit_balance_usdt", str(data.get("usdt") or 0))
         return data
 
+    async def positions(self) -> list[dict[str, Any]]:
+        settings = await db.public_settings()
+        if not settings["bybit_connected"]:
+            return []
+        key = await db.get_setting("bybit_api_key")
+        secret = await db.get_setting("bybit_api_secret")
+        if not key or not secret:
+            return []
+        try:
+            return await asyncio.to_thread(self._fetch_positions, key, secret, bool(settings["bybit_demo"]))
+        except Exception as exc:
+            log.warning("Не удалось получить позиции Bybit: %s", exc)
+            return []
+
     async def status(self) -> dict[str, Any]:
         settings = await db.public_settings()
         assets = await self.assets()
+        positions = await self.positions()
         return {
             "connected": settings["bybit_connected"],
             "demo": settings["bybit_demo"],
@@ -124,39 +188,78 @@ class BybitTrader:
             "api_key_mask": settings["bybit_api_key_mask"],
             "api_key_set": settings["bybit_api_key_set"],
             "assets": assets,
+            "positions": positions,
         }
 
-    async def execute_signal(self, parsed: ParsedSignal, signal_id: str) -> dict[str, Any]:
-        """Заглушка исполнения: пишет сделку в базу и лог, ордер на биржу не отправляет."""
+    def start_monitor(self) -> None:
+        if self._monitor_task is None or self._monitor_task.done():
+            self._monitor_task = asyncio.create_task(self._monitor_loop())
+
+    async def stop_monitor(self) -> None:
+        if self._monitor_task is not None:
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_task = None
+
+    async def execute_signal(
+        self,
+        parsed: ParsedSignal,
+        signal_id: str,
+        *,
+        leverage: int | None = None,
+    ) -> dict[str, Any]:
         settings = await db.public_settings()
         trade_id = str(uuid.uuid4())
-        qty = self._planned_qty(settings)
-        details = {
-            "stub": True,
+        lev = int(leverage or settings["leverage"] or 10)
+        details: dict[str, Any] = {
+            "stub": False,
             "action": parsed.action,
             "order_kind": parsed.order_kind,
             "entry": parsed.entry,
+            "entry_from": parsed.entry_from,
+            "entry_to": parsed.entry_to,
             "stop": None if parsed.stop is None else parsed.stop.value,
             "take_profits": [item.level.value for item in parsed.take_profits],
-            "leverage": settings["leverage"],
+            "leverage": lev,
             "risk_mode": settings["risk_mode"],
         }
-        status = "recognized"
-        if parsed.action == "NEW_ORDER":
-            await hub.emit_log(
-                "INFO",
-                f"Заглушка: открытие {parsed.side} {parsed.symbol} qty≈{qty} USDT, плечо {settings['leverage']}.",
-            )
-            status = "recognized"
-        elif parsed.action == "MODIFY_SL_TP":
-            await hub.emit_log("INFO", f"Заглушка: изменение SL/TP по сигналу {signal_id}.")
-        elif parsed.action == "CLOSE_PARTIAL":
-            await hub.emit_log("INFO", f"Заглушка: частичное закрытие {parsed.close_value}% по {signal_id}.")
-        elif parsed.action == "CLOSE_ALL":
-            await hub.emit_log("INFO", f"Заглушка: полное закрытие сигнала {signal_id}.")
-        elif parsed.action == "BREAKEVEN":
-            await hub.emit_log("INFO", f"Заглушка: перевод в безубыток сигнала {signal_id}.")
-            status = "breakeven"
+        try:
+            if parsed.action == "NEW_ORDER":
+                result = await self._open_position(parsed, trade_id, lev, settings)
+                details.update(result)
+                status = "executed" if result.get("filled") else "pending"
+                await hub.emit_log(
+                    "INFO",
+                    f"Bybit: {parsed.side} {parsed.symbol} qty={result.get('qty')} "
+                    f"{'исполнен' if result.get('filled') else 'лимит выставлен'}, плечо {lev}.",
+                )
+            elif parsed.action == "CLOSE_ALL":
+                result = await self._close_position(parsed.symbol, parsed.side, 100)
+                details.update(result)
+                status = "closed_win" if float(result.get("pnl") or 0) >= 0 else "closed_loss"
+                await hub.emit_log("INFO", f"Bybit: закрытие {parsed.symbol}.")
+            elif parsed.action == "CLOSE_PARTIAL":
+                percent = float(parsed.close_value or 50)
+                result = await self._close_position(parsed.symbol, parsed.side, percent)
+                details.update(result)
+                status = "executed"
+                await hub.emit_log("INFO", f"Bybit: частичное закрытие {percent}% {parsed.symbol}.")
+            elif parsed.action in {"BREAKEVEN", "MODIFY_SL_TP"}:
+                result = await self._modify_stops(parsed, settings)
+                details.update(result)
+                status = "breakeven" if parsed.action == "BREAKEVEN" else "executed"
+                await hub.emit_log("INFO", f"Bybit: обновлены SL/TP по {parsed.symbol}.")
+            else:
+                status = "recognized"
+        except Exception as exc:
+            status = "error"
+            details["error"] = str(exc)
+            await hub.emit_log("ERROR", f"Bybit: {exc}")
+            log.exception("Исполнение сигнала %s не удалось", signal_id)
+
         await db.insert_trade(
             {
                 "trade_id": trade_id,
@@ -164,11 +267,14 @@ class BybitTrader:
                 "created_at": utc_now(),
                 "symbol": parsed.symbol,
                 "side": parsed.side,
-                "qty": qty,
+                "qty": str(details.get("qty") or ""),
                 "status": status,
+                "pnl": float(details.get("pnl") or 0),
                 "details": details,
             }
         )
+        if status in {"executed", "pending", "breakeven", "closed_win", "closed_loss", "error"}:
+            await db.update_signal_status(signal_id, status if status != "pending" else "recognized")
         payload = {
             "trade_id": trade_id,
             "signal_id": signal_id,
@@ -178,28 +284,359 @@ class BybitTrader:
             "action": parsed.action,
         }
         await hub.broadcast("trade", payload)
-        if settings["breakeven_enabled"] and parsed.action == "NEW_ORDER":
-            await self.arm_breakeven_stub(signal_id, parsed, settings)
         return payload
 
-    async def arm_breakeven_stub(self, signal_id: str, parsed: ParsedSignal, settings: dict[str, Any]) -> None:
-        """Заглушка мониторинга безубытка: только фиксирует намерение в логе."""
-        trigger = settings.get("breakeven_trigger") or "tp1"
-        offset = settings.get("breakeven_offset_percent") or 0
-        if trigger == "tp1":
-            text = f"Заглушка BE: сигнал {signal_id} будет переведён в безубыток после TP1, отступ {offset}%."
-        else:
-            pct = settings.get("breakeven_trigger_percent") or 0
-            text = f"Заглушка BE: сигнал {signal_id} после +{pct}% движения, отступ {offset}%."
-        await hub.emit_log("INFO", text)
+    async def _open_position(
+        self,
+        parsed: ParsedSignal,
+        trade_id: str,
+        leverage: int,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        key, secret, demo = await self._creds()
+        return await asyncio.to_thread(self._open_position_sync, key, secret, demo, parsed, trade_id, leverage, settings)
 
-    def _planned_qty(self, settings: dict[str, Any]) -> str:
-        if settings.get("risk_mode") == "percent":
-            balance = float(settings.get("bybit_balance_usdt") or 0 or 0)
-            percent = float(settings.get("risk_percent") or 1)
-            value = balance * percent / 100 if balance else percent
-            return f"{value:.4f}"
-        return f"{float(settings.get('risk_usdt') or 10):.4f}"
+    def _open_position_sync(
+        self,
+        key: str,
+        secret: str,
+        demo: bool,
+        parsed: ParsedSignal,
+        trade_id: str,
+        leverage: int,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        client = self._client(key, secret, demo)
+        symbol = parsed.symbol
+        spec = self._instrument(client, symbol)
+        last = self._last_price(client, symbol)
+        entry = entry_anchor(parsed) or last
+        market = bool(parsed.open_at_market or parsed.order_kind == "MARKET" or entry_anchor(parsed) is None)
+        price = last if market else float(entry)
+        qty = self._qty(settings, leverage, price, spec)
+        self._ensure_leverage(client, symbol, leverage)
+        stop = parsed.stop.value if parsed.stop and parsed.stop.kind == "price" else None
+        tps = [item.level.value for item in parsed.take_profits if item.level.kind == "price"]
+        tick = spec["tick"]
+        order_kwargs: dict[str, Any] = {
+            "category": "linear",
+            "symbol": symbol,
+            "side": "Buy" if parsed.side == "BUY" else "Sell",
+            "orderType": "Market" if market else "Limit",
+            "qty": qty,
+            "orderLinkId": trade_id[:36],
+            "positionIdx": 0,
+        }
+        if not market:
+            order_kwargs["price"] = round_step(price, tick, down=parsed.side == "BUY")
+            order_kwargs["timeInForce"] = "GTC"
+        if stop is not None:
+            order_kwargs["stopLoss"] = round_step(stop, tick, down=parsed.side == "SELL")
+        if tps:
+            order_kwargs["takeProfit"] = round_step(tps[0], tick, down=parsed.side == "BUY")
+        if stop is not None or tps:
+            order_kwargs["tpslMode"] = "Full"
+        placed = self._ok(client.place_order(**order_kwargs), "Ордер")
+        filled = market
+        extra_ids: list[str] = []
+        if filled and len(tps) > 1:
+            extra_ids = self._place_partial_tps(client, parsed, qty, tps[1:], spec)
+        return {
+            "qty": qty,
+            "price": price,
+            "order_id": placed.get("orderId"),
+            "filled": filled,
+            "tp_order_ids": extra_ids,
+            "tp1": tps[0] if tps else None,
+            "be_armed": False,
+        }
+
+    def _place_partial_tps(
+        self,
+        client: HTTP,
+        parsed: ParsedSignal,
+        qty: str,
+        tps: list[float],
+        spec: dict[str, Any],
+    ) -> list[str]:
+        ids: list[str] = []
+        remaining = Decimal(qty)
+        parts = len(tps) + 1
+        share = (Decimal(qty) / Decimal(parts)).quantize(Decimal(str(spec["qty_step"])), rounding=ROUND_DOWN)
+        close_side = "Sell" if parsed.side == "BUY" else "Buy"
+        for tp in tps:
+            if share <= 0 or remaining <= share:
+                break
+            placed = self._ok(
+                client.place_order(
+                    category="linear",
+                    symbol=parsed.symbol,
+                    side=close_side,
+                    orderType="Limit",
+                    qty=format(share, "f"),
+                    price=round_step(tp, spec["tick"], down=parsed.side == "BUY"),
+                    timeInForce="GTC",
+                    reduceOnly=True,
+                    positionIdx=0,
+                ),
+                "Тейк-профит",
+            )
+            ids.append(str(placed.get("orderId") or ""))
+            remaining -= share
+        return ids
+
+    async def close_symbol(self, symbol: str) -> dict[str, Any]:
+        result = await self._close_position(symbol, "", 100)
+        trades = await db.list_open_trades()
+        for trade in trades:
+            if str(trade.get("symbol") or "") != symbol:
+                continue
+            details = dict(trade.get("details") or {})
+            details["closed_manually"] = True
+            pnl = float(result.get("pnl") or 0)
+            status = "closed_win" if pnl >= 0 else "closed_loss"
+            await db.update_trade_status(trade["trade_id"], status, details)
+            await db.db.execute("UPDATE trades SET pnl = ? WHERE trade_id = ?", (pnl, trade["trade_id"]))
+            await db.db.commit()
+            if trade.get("signal_id"):
+                await db.update_signal_status(str(trade["signal_id"]), status)
+        await hub.emit_log("INFO", f"Bybit: позиция {symbol} закрыта вручную.")
+        await hub.broadcast("stats", await db.dashboard_stats())
+        await hub.broadcast("bybit", await self.status())
+        return result
+
+    async def _close_position(self, symbol: str, side: str, percent: float) -> dict[str, Any]:
+        key, secret, demo = await self._creds()
+        return await asyncio.to_thread(self._close_position_sync, key, secret, demo, symbol, side, percent)
+
+    def _close_position_sync(
+        self,
+        key: str,
+        secret: str,
+        demo: bool,
+        symbol: str,
+        side: str,
+        percent: float,
+    ) -> dict[str, Any]:
+        client = self._client(key, secret, demo)
+        positions = self._fetch_positions(key, secret, demo)
+        wanted = (symbol or "").upper()
+        pos = next((item for item in positions if item["symbol"] == wanted), None)
+        if pos is None and wanted:
+            pos = next((item for item in positions if item["symbol"] == wanted), None)
+        if pos is None and len(positions) == 1 and not wanted:
+            pos = positions[0]
+        if pos is None:
+            raise RuntimeError(f"Нет открытой позиции {symbol or ''}".strip())
+        spec = self._instrument(client, pos["symbol"])
+        close_qty = float(pos["size"]) * max(1.0, min(100.0, percent)) / 100.0
+        qty = round_step(close_qty, spec["qty_step"], down=True)
+        if Decimal(qty) <= 0:
+            qty = round_step(float(pos["size"]), spec["qty_step"], down=True)
+        close_side = "Sell" if pos["side"] == "Buy" else "Buy"
+        self._ok(
+            client.place_order(
+                category="linear",
+                symbol=pos["symbol"],
+                side=close_side,
+                orderType="Market",
+                qty=qty,
+                reduceOnly=True,
+                positionIdx=0,
+            ),
+            "Закрытие",
+        )
+        pnl = float(pos.get("unrealised_pnl") or 0)
+        return {"qty": qty, "pnl": pnl, "closed_symbol": pos["symbol"]}
+
+    async def _modify_stops(self, parsed: ParsedSignal, settings: dict[str, Any]) -> dict[str, Any]:
+        key, secret, demo = await self._creds()
+        return await asyncio.to_thread(self._modify_stops_sync, key, secret, demo, parsed, settings)
+
+    def _modify_stops_sync(
+        self,
+        key: str,
+        secret: str,
+        demo: bool,
+        parsed: ParsedSignal,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        client = self._client(key, secret, demo)
+        positions = self._fetch_positions(key, secret, demo)
+        pos = next((item for item in positions if item["symbol"] == parsed.symbol), None)
+        if pos is None:
+            raise RuntimeError(f"Нет открытой позиции {parsed.symbol}")
+        spec = self._instrument(client, parsed.symbol)
+        stop = parsed.stop.value if parsed.stop and parsed.stop.kind == "price" else None
+        if parsed.action == "BREAKEVEN" or stop is None:
+            offset = float(settings.get("breakeven_offset_percent") or 0) / 100.0
+            entry = float(pos["avg_price"])
+            stop = entry * (1 + offset) if pos["side"] == "Buy" else entry * (1 - offset)
+        tp = parsed.take_profits[0].level.value if parsed.take_profits else None
+        payload: dict[str, Any] = {
+            "category": "linear",
+            "symbol": parsed.symbol,
+            "positionIdx": 0,
+            "tpslMode": "Full",
+            "stopLoss": round_step(stop, spec["tick"], down=pos["side"] == "Sell"),
+        }
+        if tp is not None:
+            payload["takeProfit"] = round_step(tp, spec["tick"], down=pos["side"] == "Buy")
+        self._ok(client.set_trading_stop(**payload), "SL/TP")
+        return {"stop": stop, "take_profit": tp}
+
+    def _instrument(self, client: HTTP, symbol: str) -> dict[str, Any]:
+        result = self._ok(client.get_instruments_info(category="linear", symbol=symbol), "Инструмент")
+        item = (result.get("list") or [{}])[0]
+        lot = item.get("lotSizeFilter") or {}
+        price = item.get("priceFilter") or {}
+        lev = item.get("leverageFilter") or {}
+        return {
+            "qty_step": str(lot.get("qtyStep") or "0.001"),
+            "min_qty": float(lot.get("minOrderQty") or 0),
+            "min_notional": float(lot.get("minNotionalValue") or 0),
+            "tick": str(price.get("tickSize") or "0.01"),
+            "max_leverage": float(lev.get("maxLeverage") or 100),
+        }
+
+    def _last_price(self, client: HTTP, symbol: str) -> float:
+        result = self._ok(client.get_tickers(category="linear", symbol=symbol), "Тикер")
+        item = (result.get("list") or [{}])[0]
+        price = float(item.get("lastPrice") or item.get("markPrice") or 0)
+        if price <= 0:
+            raise RuntimeError(f"Нет цены {symbol}")
+        return price
+
+    def _qty(self, settings: dict[str, Any], leverage: int, price: float, spec: dict[str, Any]) -> str:
+        margin = margin_usdt(settings)
+        notional = margin * max(1, leverage)
+        if spec["min_notional"] and notional < spec["min_notional"]:
+            notional = spec["min_notional"]
+        raw = notional / price if price else 0
+        qty = round_step(raw, spec["qty_step"], down=True)
+        if float(qty) < spec["min_qty"]:
+            qty = round_step(spec["min_qty"], spec["qty_step"], down=False)
+        if float(qty) <= 0:
+            raise RuntimeError("Не удалось рассчитать объём ордера")
+        return qty
+
+    def _ensure_leverage(self, client: HTTP, symbol: str, leverage: int) -> None:
+        try:
+            response = client.set_leverage(
+                category="linear",
+                symbol=symbol,
+                buyLeverage=str(leverage),
+                sellLeverage=str(leverage),
+            )
+            code = int(response.get("retCode", -1))
+            if code not in {0, 110043}:
+                raise RuntimeError(response.get("retMsg") or "Не удалось выставить плечо")
+        except Exception as exc:
+            if "leverage not modified" in str(exc).lower() or "110043" in str(exc):
+                return
+            raise
+
+    async def _monitor_loop(self) -> None:
+        while True:
+            try:
+                await self.sync_and_manage()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Монитор позиций: %s", exc)
+            await asyncio.sleep(3)
+
+    async def sync_and_manage(self) -> None:
+        settings = await db.public_settings()
+        if not settings["bybit_connected"]:
+            return
+        async with self._lock:
+            positions = {item["symbol"]: item for item in await self.positions()}
+            trades = await db.list_open_trades()
+            changed = False
+            for trade in trades:
+                if trade.get("status") not in _OPEN_STATUSES or (trade.get("details") or {}).get("stub"):
+                    continue
+                symbol = str(trade.get("symbol") or "")
+                pos = positions.get(symbol)
+                details = dict(trade.get("details") or {})
+                if trade.get("status") == "pending" and pos:
+                    await db.update_trade_status(trade["trade_id"], "executed", details)
+                    if trade.get("signal_id"):
+                        await db.update_signal_status(str(trade["signal_id"]), "executed")
+                    changed = True
+                    continue
+                if trade.get("status") in {"executed", "breakeven"} and pos is None:
+                    pnl = await self._closed_pnl(symbol)
+                    status = "closed_win" if pnl >= 0 else "closed_loss"
+                    details["pnl"] = pnl
+                    await db.update_trade_status(trade["trade_id"], status, details)
+                    await db.db.execute("UPDATE trades SET pnl = ? WHERE trade_id = ?", (pnl, trade["trade_id"]))
+                    await db.db.commit()
+                    if trade.get("signal_id"):
+                        await db.update_signal_status(str(trade["signal_id"]), status)
+                    await hub.emit_log("INFO", f"Bybit: позиция {symbol} закрыта, PnL {pnl:.4f} USDT.")
+                    changed = True
+                    continue
+                if (
+                    settings["breakeven_enabled"]
+                    and pos
+                    and trade.get("status") == "executed"
+                    and not details.get("be_armed")
+                    and self._should_arm_be(pos, details, settings)
+                ):
+                    await self._arm_breakeven(pos, settings)
+                    details["be_armed"] = True
+                    await db.update_trade_status(trade["trade_id"], "breakeven", details)
+                    if trade.get("signal_id"):
+                        await db.update_signal_status(str(trade["signal_id"]), "breakeven")
+                    await hub.emit_log("INFO", f"Bybit: {symbol} переведён в безубыток.")
+                    changed = True
+            if changed:
+                stats = await db.dashboard_stats()
+                positions = await self.positions()
+                stats["open_positions"] = len(positions)
+                await hub.broadcast("stats", stats)
+                await hub.broadcast("bybit", await self.status())
+
+    def _should_arm_be(self, pos: dict[str, Any], details: dict[str, Any], settings: dict[str, Any]) -> bool:
+        entry = float(pos.get("avg_price") or 0)
+        mark = float(pos.get("mark_price") or 0)
+        if entry <= 0 or mark <= 0:
+            return False
+        trigger = settings.get("breakeven_trigger") or "tp1"
+        if trigger == "percent":
+            move = ((mark - entry) / entry) if pos.get("side") == "Buy" else ((entry - mark) / entry)
+            return move * 100 >= float(settings.get("breakeven_trigger_percent") or 1)
+        tp1 = details.get("tp1")
+        if tp1 is None:
+            return False
+        return mark >= float(tp1) if pos.get("side") == "Buy" else mark <= float(tp1)
+
+    async def _arm_breakeven(self, pos: dict[str, Any], settings: dict[str, Any]) -> None:
+        parsed = ParsedSignal(
+            action="BREAKEVEN",
+            symbol=str(pos["symbol"]),
+            side="BUY" if pos.get("side") == "Buy" else "SELL",
+        )
+        await self._modify_stops(parsed, settings)
+
+    async def _closed_pnl(self, symbol: str) -> float:
+        try:
+            key, secret, demo = await self._creds()
+            return await asyncio.to_thread(self._closed_pnl_sync, key, secret, demo, symbol)
+        except Exception:
+            return 0.0
+
+    def _closed_pnl_sync(self, key: str, secret: str, demo: bool, symbol: str) -> float:
+        client = self._client(key, secret, demo)
+        response = client.get_closed_pnl(category="linear", symbol=symbol, limit=1)
+        if int(response.get("retCode", -1)) != 0:
+            return 0.0
+        rows = ((response.get("result") or {}).get("list") or [])
+        if not rows:
+            return 0.0
+        return float(rows[0].get("closedPnl") or 0)
 
 
 bybit_trader = BybitTrader()

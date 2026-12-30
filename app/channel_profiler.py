@@ -13,7 +13,7 @@ from pybit.unified_trading import HTTP
 from app.ai_parser import resolve_model
 from app.config import XAI_BASE_URL
 from app.database import db
-from app.models import ChannelProfile, DetectedSymbol
+from app.models import ChannelProfile, DetectedSymbol, ParsedSignal
 from app.regex_parser import parse_regex
 from app.symbols import canonical_instrument
 from app.tg_export import HistoryMessage
@@ -30,8 +30,10 @@ _PROFILE_SYSTEM = (
     '"symbol_aliases":{"ASTER":"ASTERUSDT"}'
     "}. "
     "signal_keywords: short phrases that mark a new trade setup. "
-    "noise_patterns: Python regular expressions that match updates and junk "
+    "noise_patterns: Python regular expressions that match ONLY updates and junk "
     "(TP hit, stop-loss hit, daily results, ads) so a bot can drop them without an LLM. "
+    "Never match a new setup that contains Entry Zone or Entry Target. "
+    "Do not use bare ✅, Long, or Short as alternatives. Group alternatives with parentheses. "
     "custom_parsing_prompt: a complete English system prompt that extracts one trading instruction "
     "from THIS channel's message format. It must require a JSON reply with keys "
     "action, symbol, side, order_kind, entry, entry_from, entry_to, stop, take_profits. "
@@ -50,9 +52,9 @@ _FALLBACK_NOISE = [
 ]
 
 _TICKER_PATTERNS = (
-    re.compile(r"#([A-Za-z][A-Za-z0-9]{1,14})\b"),
-    re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,14})\s*/\s*USDT\b", re.IGNORECASE),
-    re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,14}USDT)\b", re.IGNORECASE),
+    re.compile(r"#([A-Za-z0-9]{2,20})\b"),
+    re.compile(r"\b([A-Za-z0-9]{2,20})\s*/\s*USDT\b", re.IGNORECASE),
+    re.compile(r"\b([A-Za-z0-9]{2,20}USDT)\b", re.IGNORECASE),
 )
 
 _LEVERAGE = re.compile(r"(?:leverage|плечо)\s*[:=]?\s*(?:cross|isolated)?\s*\(?\s*(\d+)\s*x", re.IGNORECASE)
@@ -75,7 +77,7 @@ def collect_raw_tickers(messages: list[HistoryMessage]) -> list[str]:
         for pattern in _TICKER_PATTERNS:
             for match in pattern.finditer(item.text):
                 raw = match.group(1).upper()
-                if raw in seen:
+                if raw in seen or not any(ch.isalpha() for ch in raw):
                     continue
                 seen.add(raw)
                 found.append(raw)
@@ -110,19 +112,67 @@ def representative_sample(messages: list[HistoryMessage], limit: int = 64) -> li
     return picked[:limit]
 
 
-def match_noise_pattern(text: str, patterns: list[str]) -> str | None:
+_UPDATE_MARKERS = (
+    "СРАБОТАЛ СТОП",
+    "ДОСТИГНУТ ТЕЙК",
+    "ДОСТИГНУТЫ ВСЕ ТЕЙК",
+    "ЧИСТОЕ ДВИЖЕНИЕ",
+    "ЗАКРЫТО В БЕЗУБЫТОК",
+    "STOP LOSS HIT",
+    "TAKE PROFIT HIT",
+)
+
+
+def is_new_setup(text: str) -> bool:
     folded = text or ""
+    upper = folded.upper()
+    if any(marker in upper for marker in _UPDATE_MARKERS):
+        return False
+    if "ENTRY ZONE" in upper or "ENTRY TARGET" in upper or "ENTRY AS MARKET" in upper:
+        return True
+    parsed = parse_regex(folded)
+    return (
+        parsed.action == "NEW_ORDER"
+        and bool(parsed.side)
+        and (parsed.entry is not None or parsed.entry_from is not None)
+        and (parsed.stop is not None or bool(parsed.take_profits))
+    )
+
+
+def _pattern_matches(text: str, pattern: str) -> bool:
+    raw = (pattern or "").strip()
+    if not raw:
+        return False
+    try:
+        return re.search(raw, text or "", flags=re.IGNORECASE | re.MULTILINE) is not None
+    except re.error:
+        return raw.lower() in (text or "").lower()
+
+
+def match_noise_pattern(text: str, patterns: list[str]) -> str | None:
+    if is_new_setup(text):
+        return None
+    folded = text or ""
+    for pattern in patterns:
+        raw = (pattern or "").strip()
+        if raw and _pattern_matches(folded, raw):
+            return raw
+    return None
+
+
+def sanitize_noise_patterns(patterns: list[str], texts: list[str]) -> list[str]:
+    """Убирает regex, которые цепляют новые сетапы канала."""
+    setups = [text for text in texts if is_new_setup(text)]
+    kept: list[str] = []
     for pattern in patterns:
         raw = (pattern or "").strip()
         if not raw:
             continue
-        try:
-            if re.search(raw, folded, flags=re.IGNORECASE | re.MULTILINE):
-                return raw
-        except re.error:
-            if raw.lower() in folded.lower():
-                return raw
-    return None
+        if any(_pattern_matches(text, raw) for text in setups):
+            log.warning("Шумовой паттерн отброшен, потому что совпадает с сигналом: %s", raw)
+            continue
+        kept.append(raw)
+    return kept
 
 
 def apply_symbol_aliases(symbol: str, aliases: dict[str, str] | None) -> str:
@@ -194,7 +244,10 @@ async def analyze_channel_history(
     local_tickers = collect_raw_tickers(messages)
     grok = await _ask_grok_profile(sample, api_key=api_key, model=model, title=title)
     keywords = _string_list(grok.get("signal_keywords")) or ["Entry Zone", "Entry Target", "Long", "Short"]
-    noise = _merge_patterns(_string_list(grok.get("noise_patterns")), _FALLBACK_NOISE)
+    noise = sanitize_noise_patterns(
+        _merge_patterns(_string_list(grok.get("noise_patterns")), _FALLBACK_NOISE),
+        [item.text for item in messages],
+    )
     prompt = _ensure_parser_schema(str(grok.get("custom_parsing_prompt") or "").strip() or _default_prompt())
     aliases = _alias_map(grok.get("symbol_aliases"), local_tickers)
     leverage = grok.get("default_leverage")
@@ -242,6 +295,36 @@ def map_to_listed_symbol(symbol: str, instruments: set[str]) -> tuple[str, str]:
         if candidate in instruments:
             return candidate, "mapped"
     return wanted, "unmapped"
+
+
+def listed_price_multiplier(raw_symbol: str, listed_symbol: str) -> float:
+    raw = canonical_instrument(raw_symbol)
+    listed = canonical_instrument(listed_symbol)
+    if not raw or not listed or raw == listed:
+        return 1.0
+    raw_base = raw[:-4] if raw.endswith("USDT") else raw
+    listed_base = listed[:-4] if listed.endswith("USDT") else listed
+    for prefix in ("1000000", "10000", "1000"):
+        if listed_base == f"{prefix}{raw_base}":
+            return float(prefix)
+    return 1.0
+
+
+def scale_parsed_prices(parsed: ParsedSignal, multiplier: float) -> None:
+    if multiplier == 1.0:
+        return
+    if parsed.entry is not None:
+        parsed.entry *= multiplier
+    if parsed.entry_from is not None:
+        parsed.entry_from *= multiplier
+    if parsed.entry_to is not None:
+        parsed.entry_to *= multiplier
+    if parsed.stop is not None and parsed.stop.kind == "price":
+        parsed.stop.value *= multiplier
+    for item in parsed.take_profits:
+        if item.level.kind == "price":
+            item.level.value *= multiplier
+    parsed.entries = [value * multiplier for value in parsed.entries]
 
 
 async def resolve_detected_symbols(raw_tickers: list[str], aliases: dict[str, str]) -> list[DetectedSymbol]:

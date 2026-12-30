@@ -8,8 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.backtester import simulate_trade, summarize_trades
-from app.channel_profiler import match_noise_pattern
+from app.backtester import compare_channel_result, simulate_trade, summarize_trades
+from app.channel_profiler import (
+    listed_price_multiplier,
+    match_noise_pattern,
+    sanitize_noise_patterns,
+    scale_parsed_prices,
+)
 from app.market_data import MarketDataStore, missing_ranges
 from app.noise import profile_noise_reason
 from app.regex_parser import parse_regex
@@ -65,10 +70,38 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(parsed.action, "NEW_ORDER")
         self.assertEqual(parsed.side, "SELL")
         self.assertEqual(parsed.symbol, "ASTERUSDT")
+        bad = r"📣.*Short|Long.*❌|✅|🟠"
+        self.assertIsNone(match_noise_pattern(rows[0].text, [bad]))
+        self.assertEqual(
+            sanitize_noise_patterns([bad, "Сработал стоп-лосс"], [rows[0].text, "Сработал стоп-лосс"]),
+            ["Сработал стоп-лосс"],
+        )
         self.assertAlmostEqual(parsed.entry_from or 0, 0.7025)
         self.assertAlmostEqual(parsed.entry_to or 0, 0.7084)
         self.assertIsNotNone(parsed.stop)
         self.assertTrue(parsed.take_profits)
+        mog = parse_regex(
+            "🟢 #1000000MOG/USDT Long\n✅ Entry Target: 0.1055 (Entry as market)\n"
+            "Take-Profit Targets:\n1) 0.1063861\nStop Target: 0.1044054"
+        )
+        self.assertEqual(mog.symbol, "1000000MOGUSDT")
+        pepe = parse_regex(
+            "🟢 #1000PEPE/USDT Long\n✅ Entry Zone: 0.010 - 0.011\n"
+            "Take-Profit Targets:\n1) 0.012\nStop Target: 0.009"
+        )
+        self.assertEqual(pepe.symbol, "1000PEPEUSDT")
+        pepes = parse_regex(
+            "🔴 #PEPE/USDT Short\n✅ Entry Zone: 3.8701E-6 - 3.8869E-6\n"
+            "Take-Profit Targets:\n1) 0.0000038377\nStop Target: 0.0000039121"
+        )
+        self.assertEqual(pepes.symbol, "PEPEUSDT")
+        self.assertAlmostEqual(pepes.entry_from or 0, 3.8701e-6)
+        self.assertAlmostEqual(pepes.entry_to or 0, 3.8869e-6)
+        self.assertAlmostEqual(pepes.stop.value if pepes.stop else 0, 3.9121e-6)
+        self.assertEqual(listed_price_multiplier("PEPEUSDT", "1000PEPEUSDT"), 1000.0)
+        scale_parsed_prices(pepes, 1000.0)
+        self.assertAlmostEqual(pepes.entry_from or 0, 0.0038701)
+        self.assertAlmostEqual(pepes.stop.value if pepes.stop else 0, 0.0039121)
 
     def test_real_export_sample_if_present(self) -> None:
         if not EXPORT_PATH.is_file():
@@ -87,6 +120,10 @@ class NormalizeTests(unittest.TestCase):
             profile_noise_reason(update.text, [r"сработал\s+стоп"]),
             "profile_noise",
         )
+        bad = r"📣.*Short|Long.*❌|✅|🟠"
+        self.assertIsNone(match_noise_pattern(aster.text, [bad]))
+        self.assertIsNotNone(match_noise_pattern(update.text, [bad, r"сработал\s+стоп"]))
+        self.assertEqual(sanitize_noise_patterns([bad, r"сработал\s+стоп"], [aster.text, update.text]), [r"сработал\s+стоп"])
 
 
 class MarketDataTests(unittest.TestCase):
@@ -199,6 +236,43 @@ class BacktestSimTests(unittest.TestCase):
         self.assertEqual(result["exit_reason"], "sl")
         self.assertLess(result["pnl_pct"], 0)
 
+    def test_zone_mid_waits_until_price_traded(self) -> None:
+        start = 1_700_000_000
+        candles = self._candles(
+            start,
+            [
+                (110, 111, 109, 110),
+                (104.2, 104.4, 104.1, 104.3),
+                (104.8, 105.2, 104.7, 105.0),
+                (105, 105.1, 97, 98),
+            ],
+        )
+        result = simulate_trade(
+            side="BUY",
+            candles=candles,
+            signal_ts=start,
+            entry_mode="zone",
+            entry=None,
+            entry_from=104,
+            entry_to=106,
+            stop=99,
+            take_profits=[120],
+            zone_ttl_minutes=240,
+            zone_fill="mid",
+            leverage=1,
+            breakeven_enabled=False,
+            breakeven_trigger="tp1",
+            breakeven_trigger_percent=1,
+            breakeven_offset_percent=0.05,
+            hold_hours=24,
+        )
+        self.assertEqual(result["entry_ts"], start + 120)
+        self.assertAlmostEqual(result["entry_price"], 105)
+        fill = next(item for item in result["events"] if item["kind"] == "fill")
+        fill_candle = candles[2]
+        self.assertGreaterEqual(fill["price"], fill_candle["low"])
+        self.assertLessEqual(fill["price"], fill_candle["high"])
+
     def test_same_candle_sl_before_tp(self) -> None:
         start = 1_700_000_000
         candles = self._candles(start, [(100, 104, 97, 101)])
@@ -255,6 +329,13 @@ class BacktestSimTests(unittest.TestCase):
         self.assertIn("TP1", result["hits"])
         self.assertIn("BE", result["hits"])
         self.assertIn("SL", result["hits"])
+        kinds = [item["kind"] for item in result["events"]]
+        self.assertEqual(kinds[:2], ["signal", "fill"])
+        self.assertIn("tp1", kinds)
+        self.assertIn("be", kinds)
+        self.assertIn("sl", kinds)
+        stamps = [int(item["ts"]) for item in result["events"] if item.get("ts") is not None]
+        self.assertEqual(stamps, sorted(stamps))
 
     def test_summarize(self) -> None:
         stats = summarize_trades(
@@ -266,6 +347,20 @@ class BacktestSimTests(unittest.TestCase):
         self.assertEqual(stats["winrate"], 50.0)
         self.assertEqual(stats["net_pnl_pct"], 1.0)
         self.assertGreaterEqual(stats["max_drawdown_pct"], 1.0)
+
+    def test_channel_compare_mismatch(self) -> None:
+        verdict = compare_channel_result(
+            [{"text": "Достигнут тейк-профит 1"}],
+            "sl",
+            ["SL"],
+        )
+        self.assertEqual(verdict, "mismatch")
+        matched = compare_channel_result(
+            [{"text": "Сработал стоп-лосс"}],
+            "sl",
+            ["SL"],
+        )
+        self.assertEqual(matched, "match")
 
 
 if __name__ == "__main__":

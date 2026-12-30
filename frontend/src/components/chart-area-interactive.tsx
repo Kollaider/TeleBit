@@ -28,6 +28,7 @@ import {
   ToggleGroupItem,
 } from "@/components/ui/toggle-group"
 import type { PnlPoint } from "@/lib/types"
+import { zeroSplitOffset } from "@/lib/chart-zero"
 
 const chartConfig = {
   pnl: {
@@ -35,6 +36,9 @@ const chartConfig = {
     color: "#10b981",
   },
 } satisfies ChartConfig
+
+const PNL_GREEN = "#10b981"
+const PNL_RED = "#f43f5e"
 
 export function ChartAreaInteractive({ data }: { data: PnlPoint[] }) {
   const isMobile = useIsMobile()
@@ -50,6 +54,7 @@ export function ChartAreaInteractive({ data }: { data: PnlPoint[] }) {
     const days = timeRange === "7d" ? 7 : timeRange === "14d" ? 14 : 30
     return data.slice(-days)
   }, [data, timeRange])
+  const pnlZeroOffset = zeroSplitOffset(filteredData.map((point) => point.pnl))
 
   return (
     <Card className="@container/card border-zinc-800 bg-zinc-900/50 shadow-none">
@@ -102,15 +107,28 @@ export function ChartAreaInteractive({ data }: { data: PnlPoint[] }) {
           <AreaChart data={filteredData}>
             <defs>
               <linearGradient id="fillPnl" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="var(--color-pnl)" stopOpacity={0.8} />
-                <stop offset="95%" stopColor="var(--color-pnl)" stopOpacity={0.1} />
+                <stop offset="0%" stopColor={PNL_GREEN} stopOpacity={0.8} />
+                <stop offset={`${pnlZeroOffset * 100}%`} stopColor={PNL_GREEN} stopOpacity={0.1} />
+                <stop offset={`${pnlZeroOffset * 100}%`} stopColor={PNL_RED} stopOpacity={0.1} />
+                <stop offset="100%" stopColor={PNL_RED} stopOpacity={0.8} />
+              </linearGradient>
+              <linearGradient id="strokePnl" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={PNL_GREEN} />
+                <stop offset={`${pnlZeroOffset * 100}%`} stopColor={PNL_GREEN} />
+                <stop offset={`${pnlZeroOffset * 100}%`} stopColor={PNL_RED} />
+                <stop offset="100%" stopColor={PNL_RED} />
               </linearGradient>
             </defs>
             <CartesianGrid vertical={false} />
             <YAxis
               tickLine={false}
               axisLine={false}
-              width={40}
+              width={56}
+              domain={[
+                (dataMin: number) => Math.min(0, dataMin),
+                (dataMax: number) => Math.max(0, dataMax),
+              ]}
+              tickFormatter={(value) => Number(value).toFixed(0)}
               tick={{ className: "font-mono tabular-nums" }}
             />
             <XAxis
@@ -145,7 +163,7 @@ export function ChartAreaInteractive({ data }: { data: PnlPoint[] }) {
               dataKey="pnl"
               type="natural"
               fill="url(#fillPnl)"
-              stroke="var(--color-pnl)"
+              stroke="url(#strokePnl)"
             />
           </AreaChart>
         </ChartContainer>

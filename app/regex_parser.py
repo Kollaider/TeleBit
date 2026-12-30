@@ -24,8 +24,10 @@ _SKIP = set(_SIDE) | {
     "ZONE", "HALF", "CLOSE", "CANCEL", "MANUAL", "MANUALLY", "OPEN", "REST",
     "TARGET", "TARGETS", "PROFIT", "LEVERAGE", "HIT", "DONE", "MOVE", "ORDER",
     "ORDERS", "PENDING", "SIGNAL", "THE", "FROM", "WITH", "USDT", "USD",
+    "AS", "AT", "ON", "OR", "TO", "BY", "AND",
 } | set(STATUS_WORDS)
-_NUMBER = r"(\d+(?:[.,]\d+)?)"
+_TICKER_BODY = r"[A-Z0-9]{2,20}"
+_NUMBER = r"(\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)"
 _PIPS = r"(?:PIPS?|ПИПС\w*|ПУНКТ\w*)"
 _ENTRY_CALL = re.compile(
     r"\b(?:BUY|SELL)\s+NOW\b|\bNOW\s+(?:BUY|SELL)\b|"
@@ -196,16 +198,20 @@ def _side(upper: str) -> str:
     return ""
 
 
+def _valid_ticker(token: str) -> bool:
+    return bool(token) and bool(re.search(r"[A-Z]", token)) and token not in _SKIP and not token.startswith("TP")
+
+
 def _symbol(upper: str) -> str:
-    pair = re.search(r"#?\b([A-Z][A-Z0-9]{1,14})\s*/\s*(USDT|USD|USDC)\b", upper)
-    if pair:
+    pair = re.search(rf"#?\b({_TICKER_BODY})\s*/\s*(USDT|USD|USDC)\b", upper)
+    if pair and _valid_ticker(pair.group(1)):
         return canonical_instrument(pair.group(1) + pair.group(2))
-    tagged = re.search(r"#([A-Z][A-Z0-9]{1,14})\b", upper)
-    if tagged:
+    tagged = re.search(rf"#({_TICKER_BODY})\b", upper)
+    if tagged and _valid_ticker(tagged.group(1)):
         return canonical_instrument(tagged.group(1))
-    for match in re.finditer(r"\b[A-Z][A-Z0-9]{1,14}(?:USDT|USD)?\b", upper):
+    for match in re.finditer(rf"\b({_TICKER_BODY})(?:USDT|USD)?\b", upper):
         token = match.group(0)
-        if token not in _SKIP and not token.startswith("TP"):
+        if _valid_ticker(match.group(1)) and token not in _SKIP:
             return canonical_instrument(token)
     return ""
 

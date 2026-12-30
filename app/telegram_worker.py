@@ -18,8 +18,12 @@ from telethon.errors import (
     PasswordHashInvalidError,
     SessionPasswordNeededError,
     SessionRevokedError,
+    UserAlreadyParticipantError,
 )
-from telethon.tl.types import User
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.types import Channel, Chat, User
+from telethon.utils import get_peer_id
 
 from app.config import (
     AUTH_TIMEOUT_SECONDS,
@@ -316,6 +320,96 @@ class TelegramWorker:
         await hub.emit_log("INFO", f"Слушаем каналов: {len(enabled_ids)}.")
         return await db.list_channels()
 
+    async def add_channel(self, query: str) -> dict[str, Any]:
+        client = await self._ready_client()
+        entity = await self._resolve_channel(client, query)
+        if isinstance(entity, User):
+            raise RuntimeError("Это личный чат. Укажите канал или группу.")
+        try:
+            await client(JoinChannelRequest(entity))
+        except UserAlreadyParticipantError:
+            pass
+        except Exception:
+            # Уже состоим в канале или вступление не требуется для чтения.
+            pass
+        channel_id = str(get_peer_id(entity))
+        title = getattr(entity, "title", None) or getattr(entity, "username", None) or channel_id
+        username = getattr(entity, "username", None)
+        kind = "группа" if getattr(entity, "megagroup", False) or isinstance(entity, Chat) else "канал"
+        row = {
+            "id": channel_id,
+            "title": str(title),
+            "username": username,
+            "kind": kind,
+            "enabled": True,
+        }
+        self._titles[channel_id] = str(title)
+        await db.upsert_channel(row, enabled=True)
+        await self._listen()
+        await hub.emit_log("INFO", f"Добавлен канал {title}.")
+        return row
+
+    async def remove_channel(self, channel_id: str) -> list[dict[str, Any]]:
+        await db.remove_channel(str(channel_id))
+        self._titles.pop(str(channel_id), None)
+        await self._listen()
+        await hub.emit_log("INFO", f"Канал {channel_id} убран из прослушивания.")
+        return await db.list_channels()
+
+    async def _ready_client(self) -> TelegramClient:
+        client = self._client
+        if client is None:
+            raise RuntimeError("Сначала подключите Telegram.")
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Сначала подключите Telegram.")
+        return client
+
+    async def _resolve_channel(self, client: TelegramClient, query: str) -> Any:
+        raw = (query or "").strip()
+        if not raw:
+            raise RuntimeError("Укажите ссылку, @username или имя канала.")
+        invite = _invite_hash(raw)
+        if invite:
+            try:
+                updates = await client(ImportChatInviteRequest(invite))
+                chats = getattr(updates, "chats", None) or []
+                if chats:
+                    return chats[0]
+            except UserAlreadyParticipantError:
+                checked = await client(CheckChatInviteRequest(invite))
+                chat = getattr(checked, "chat", None)
+                if chat is not None:
+                    return chat
+            raise RuntimeError("Не удалось открыть канал по приглашению.")
+        explicit = _explicit_username_or_id(raw)
+        if explicit is not None:
+            try:
+                return await client.get_entity(explicit)
+            except Exception as exc:
+                raise RuntimeError(f"Канал не найден: {raw}") from exc
+        needle = raw.casefold()
+        exact: list[Any] = []
+        async for dialog in client.iter_dialogs(limit=400):
+            title = str(dialog.title or dialog.name or "")
+            entity = dialog.entity
+            if isinstance(entity, User):
+                continue
+            if title.casefold() == needle:
+                exact.append(entity)
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise RuntimeError("Найдено несколько каналов с таким именем. Укажите ссылку или @username.")
+        bare = _username_or_id(raw)
+        if isinstance(bare, str):
+            try:
+                return await client.get_entity(bare)
+            except Exception:
+                pass
+        raise RuntimeError(f"Канал не найден: {raw}. Укажите точное имя, ссылку или @username.")
+
     async def fetch_channel_history(self, channel_id: str, limit: int = 100) -> tuple[str, str, list[dict[str, Any]]]:
         """Читает последние сообщения канала без live-ingest. Возвращает id, title, rows."""
         from app.tg_export import HistoryMessage, normalize_tg_text
@@ -563,6 +657,53 @@ class TelegramWorker:
             await ingest_message(text=str(text), source=source, event_kind=event_kind)
         except Exception as exc:
             await hub.emit_log("ERROR", f"Ошибка обработки сообщения: {exc}")
+
+
+def _invite_hash(query: str) -> str:
+    text = query.strip()
+    for prefix in (
+        "https://t.me/+",
+        "http://t.me/+",
+        "t.me/+",
+        "https://t.me/joinchat/",
+        "http://t.me/joinchat/",
+        "t.me/joinchat/",
+    ):
+        if text.lower().startswith(prefix):
+            return text[len(prefix) :].strip().strip("/")
+    if text.startswith("+") and len(text) > 8:
+        return text[1:]
+    return ""
+
+
+def _explicit_username_or_id(query: str) -> str | int | None:
+    text = query.strip()
+    lowered = text.lower()
+    linked = False
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "telegram.me/"):
+        if lowered.startswith(prefix):
+            text = text[len(prefix) :]
+            linked = True
+            break
+    text = text.split("?")[0].strip().strip("/")
+    if text.startswith("@"):
+        text = text[1:]
+        linked = True
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if linked and text and "/" not in text:
+        return text
+    return None
+
+
+def _username_or_id(query: str) -> str | int | None:
+    explicit = _explicit_username_or_id(query)
+    if explicit is not None:
+        return explicit
+    text = query.strip()
+    if text.replace("_", "").isalnum() and not text.isdigit():
+        return text
+    return None
 
 
 telegram_worker = TelegramWorker()

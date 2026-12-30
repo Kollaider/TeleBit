@@ -142,7 +142,7 @@ class MarketDataStore:
         """Докачивает недостающие минутные свечи. Возвращает число записанных баров."""
         symbol = (symbol or "").upper()
         start = align_minute(start_ts)
-        end = align_minute(end_ts)
+        end = min(align_minute(end_ts), align_minute(int(time.time())))
         if not symbol or end < start:
             return 0
         async with self._lock:
@@ -151,6 +151,15 @@ class MarketDataStore:
             written = 0
             total_missing = sum(((b - a) // 60) + 1 for a, b in gaps)
             done_missing = 0
+            if progress is not None:
+                await progress(
+                    {
+                        "symbol": symbol,
+                        "written": 0,
+                        "missing": total_missing,
+                        "done": 0 if total_missing else 1,
+                    }
+                )
             for gap_start, gap_end in gaps:
                 cursor_end = gap_end
                 while cursor_end >= gap_start:

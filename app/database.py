@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiosqlite
@@ -39,7 +39,7 @@ _DEFAULTS: dict[str, str] = {
     "bybit_testnet": "0",
     "bybit_connected": "0",
     "bybit_balance_usdt": "",
-    "risk_mode": "usdt",
+    "risk_mode": "percent",
     "risk_usdt": "10",
     "risk_percent": "1",
     "leverage": "10",
@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS trades (
   qty TEXT,
   status TEXT NOT NULL,
   pnl REAL NOT NULL DEFAULT 0,
-  details TEXT NOT NULL DEFAULT '{}'
+  details TEXT NOT NULL DEFAULT '{}',
+  closed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS logs (
@@ -148,6 +149,18 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _to_utc_stamp(value: datetime) -> str:
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _period_starts_utc() -> tuple[str, str, str]:
+    now = datetime.now().astimezone()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    return _to_utc_stamp(today), _to_utc_stamp(week), _to_utc_stamp(month)
+
+
 class Database:
     """Одно соединение aiosqlite в режиме WAL."""
 
@@ -162,6 +175,7 @@ class Database:
         await self._db.execute("PRAGMA journal_mode = WAL")
         await self._db.executescript(SCHEMA)
         await self._db.commit()
+        await self._ensure_trade_columns()
         await self._seed_defaults()
 
     async def close(self) -> None:
@@ -195,7 +209,24 @@ class Database:
         # Старый флаг testnet больше не используем: демо-счёт Bybit живёт на api-demo.
         if await self.get_setting("bybit_demo") == "":
             await self.set_setting("bybit_demo", "1")
+        if await self.get_setting("risk_mode") == "usdt" and await self.get_setting("risk_mode_migrated") != "1":
+            await self.set_setting("risk_mode", "percent")
+            await self.set_setting("risk_mode_migrated", "1")
         await self.db.commit()
+
+    async def _ensure_trade_columns(self) -> None:
+        cursor = await self.db.execute("PRAGMA table_info(trades)")
+        columns = {str(row["name"]) for row in await cursor.fetchall()}
+        if "closed_at" not in columns:
+            await self.db.execute("ALTER TABLE trades ADD COLUMN closed_at TEXT")
+            await self.db.execute(
+                """
+                UPDATE trades
+                SET closed_at = created_at
+                WHERE closed_at IS NULL AND status IN ('closed_win', 'closed_loss')
+                """
+            )
+            await self.db.commit()
 
     async def get_setting(self, key: str, default: str = "") -> str:
         cursor = await self.db.execute("SELECT value FROM settings WHERE key = ?", (key,))
@@ -241,7 +272,7 @@ class Database:
             "bybit_testnet": False,
             "bybit_connected": raw.get("bybit_connected", "0") == "1",
             "bybit_balance_usdt": raw.get("bybit_balance_usdt", ""),
-            "risk_mode": raw.get("risk_mode", "usdt"),
+            "risk_mode": raw.get("risk_mode", "percent"),
             "risk_usdt": float(raw.get("risk_usdt") or 10),
             "risk_percent": float(raw.get("risk_percent") or 1),
             "leverage": int(float(raw.get("leverage") or 10)),
@@ -277,9 +308,35 @@ class Database:
             )
         await self.db.commit()
 
+    async def upsert_channel(self, row: dict[str, Any], *, enabled: bool = True) -> None:
+        await self.db.execute(
+            """
+            INSERT INTO channels(channel_id, title, username, kind, enabled, added_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET
+              title = excluded.title,
+              username = excluded.username,
+              kind = excluded.kind,
+              enabled = excluded.enabled
+            """,
+            (
+                str(row["id"]),
+                str(row.get("title") or row["id"]),
+                row.get("username"),
+                str(row.get("kind") or "канал"),
+                1 if enabled else 0,
+                utc_now(),
+            ),
+        )
+        await self.db.commit()
+
+    async def remove_channel(self, channel_id: str) -> None:
+        await self.db.execute("DELETE FROM channels WHERE channel_id = ?", (channel_id,))
+        await self.db.commit()
+
     async def list_channels(self) -> list[dict[str, Any]]:
         cursor = await self.db.execute(
-            "SELECT channel_id, title, username, kind, enabled FROM channels ORDER BY title"
+            "SELECT channel_id, title, username, kind, enabled FROM channels WHERE enabled = 1 ORDER BY title"
         )
         rows = await cursor.fetchall()
         return [
@@ -388,6 +445,44 @@ class Database:
         )
         await self.db.commit()
 
+    async def update_signal_status(self, signal_id: str, status: str) -> None:
+        await self.db.execute("UPDATE signals SET status = ? WHERE signal_id = ?", (status, signal_id))
+        await self.db.commit()
+
+    async def trade_by_signal(self, signal_id: str) -> dict[str, Any] | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM trades WHERE signal_id = ? ORDER BY created_at DESC LIMIT 1",
+            (signal_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item.get("details") or "{}")
+        except json.JSONDecodeError:
+            item["details"] = {}
+        return item
+
+    async def list_open_trades(self) -> list[dict[str, Any]]:
+        cursor = await self.db.execute(
+            """
+            SELECT * FROM trades
+            WHERE status IN ('executed', 'recognized', 'breakeven', 'pending')
+            ORDER BY created_at DESC
+            """
+        )
+        rows = await cursor.fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["details"] = json.loads(item.get("details") or "{}")
+            except json.JSONDecodeError:
+                item["details"] = {}
+            result.append(item)
+        return result
+
     async def signal_row_for_message(self, channel_id: str, msg_id: int) -> dict[str, Any] | None:
         cursor = await self.db.execute(
             "SELECT * FROM signals WHERE channel_id = ? AND telegram_msg_id = ?",
@@ -430,8 +525,20 @@ class Database:
         await self.db.commit()
 
     async def update_trade_status(self, trade_id: str, status: str, details: dict[str, Any] | None = None) -> None:
+        closed_at = utc_now() if status in {"closed_win", "closed_loss"} else None
         if details is None:
-            await self.db.execute("UPDATE trades SET status = ? WHERE trade_id = ?", (status, trade_id))
+            if closed_at:
+                await self.db.execute(
+                    "UPDATE trades SET status = ?, closed_at = COALESCE(closed_at, ?) WHERE trade_id = ?",
+                    (status, closed_at, trade_id),
+                )
+            else:
+                await self.db.execute("UPDATE trades SET status = ? WHERE trade_id = ?", (status, trade_id))
+        elif closed_at:
+            await self.db.execute(
+                "UPDATE trades SET status = ?, details = ?, closed_at = COALESCE(closed_at, ?) WHERE trade_id = ?",
+                (status, json.dumps(details, ensure_ascii=False), closed_at, trade_id),
+            )
         else:
             await self.db.execute(
                 "UPDATE trades SET status = ?, details = ? WHERE trade_id = ?",
@@ -477,12 +584,28 @@ class Database:
         wins = await self.db.execute("SELECT COUNT(*) AS n FROM trades WHERE status = 'closed_win'")
         win_n = int((await wins.fetchone())["n"])
         winrate = round((win_n / closed_n) * 100, 1) if closed_n else 0.0
+        today_start, week_start, month_start = _period_starts_utc()
         return {
             "total_signals": total_signals,
             "open_positions": open_positions,
             "pnl_usdt": round(pnl, 4),
+            "pnl_today": await self._closed_pnl_since(today_start),
+            "pnl_week": await self._closed_pnl_since(week_start),
+            "pnl_month": await self._closed_pnl_since(month_start),
             "winrate": winrate,
         }
+
+    async def _closed_pnl_since(self, since_utc: str) -> float:
+        row = await self.db.execute(
+            """
+            SELECT COALESCE(SUM(pnl), 0) AS pnl
+            FROM trades
+            WHERE status IN ('closed_win', 'closed_loss')
+              AND COALESCE(closed_at, created_at) >= ?
+            """,
+            (since_utc,),
+        )
+        return round(float((await row.fetchone())["pnl"]), 4)
 
     async def add_log(self, ts: str, level: str, message: str) -> None:
         await self.db.execute(
@@ -583,30 +706,37 @@ class Database:
         )
         await self.db.commit()
 
-    async def list_channel_history(self, channel_id: str, limit: int = 0) -> list[dict[str, Any]]:
+    async def list_channel_history(
+        self,
+        channel_id: str,
+        limit: int = 0,
+        since_ts: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses = ["channel_id = ?"]
+        params: list[Any] = [channel_id]
+        if since_ts and since_ts > 0:
+            clauses.append("date_unixtime >= ?")
+            params.append(int(since_ts))
+        sql = f"""
+            SELECT msg_id, date_unixtime, reply_to_msg_id, text
+            FROM channel_history
+            WHERE {' AND '.join(clauses)}
+            ORDER BY date_unixtime ASC, msg_id ASC
+        """
         if limit and limit > 0:
-            cursor = await self.db.execute(
-                """
-                SELECT msg_id, date_unixtime, reply_to_msg_id, text
-                FROM channel_history
-                WHERE channel_id = ?
-                ORDER BY date_unixtime ASC, msg_id ASC
-                LIMIT ?
-                """,
-                (channel_id, limit),
-            )
-        else:
-            cursor = await self.db.execute(
-                """
-                SELECT msg_id, date_unixtime, reply_to_msg_id, text
-                FROM channel_history
-                WHERE channel_id = ?
-                ORDER BY date_unixtime ASC, msg_id ASC
-                """,
-                (channel_id,),
-            )
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        cursor = await self.db.execute(sql, params)
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+    async def channel_history_latest_ts(self, channel_id: str) -> int:
+        cursor = await self.db.execute(
+            "SELECT MAX(date_unixtime) AS ts FROM channel_history WHERE channel_id = ?",
+            (channel_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row["ts"] or 0) if row else 0
 
     async def channel_history_count(self, channel_id: str) -> int:
         cursor = await self.db.execute(
@@ -648,6 +778,17 @@ class Database:
                 utc_now(),
                 run_id,
             ),
+        )
+        await self.db.commit()
+
+    async def fail_stale_backtest_runs(self) -> None:
+        await self.db.execute(
+            """
+            UPDATE backtest_runs
+            SET status = 'error', error = ?, updated_at = ?
+            WHERE status IN ('queued', 'running')
+            """,
+            ("Прогон прерван перезапуском сервера", utc_now()),
         )
         await self.db.commit()
 

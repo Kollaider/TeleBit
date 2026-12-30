@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { Trash2Icon } from "lucide-react"
 
 import { api } from "@/lib/api"
 import type { BybitStatus, ChannelRow, PublicSettings, TelegramSnapshot } from "@/lib/types"
@@ -10,7 +11,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -46,7 +46,7 @@ export function ConnectionsPanel({
   const [xaiKey, setXaiKey] = useState("")
   const [grokModel, setGrokModel] = useState(settings?.grok_model || "grok-3-mini")
   const [llmEnabled, setLlmEnabled] = useState(settings?.llm_enabled ?? true)
-  const [dialogs, setDialogs] = useState<ChannelRow[]>(channels)
+  const [channelQuery, setChannelQuery] = useState("")
   const [message, setMessage] = useState("")
 
   async function run(action: () => Promise<void>) {
@@ -143,54 +143,61 @@ export function ConnectionsPanel({
               Удалить сессию
             </Button>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-sm">Каналы</span>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() =>
-                run(async () => {
-                  const data = await api<{ dialogs: ChannelRow[] }>("/api/telegram/dialogs")
-                  setDialogs(data.dialogs)
-                })
-              }
-            >
-              Обновить
-            </Button>
+          <div className="grid gap-1.5">
+            <Label htmlFor="channel-query">Канал</Label>
+            <div className="flex gap-2">
+              <Input
+                id="channel-query"
+                value={channelQuery}
+                placeholder="@username, t.me/... или имя"
+                onChange={(e) => setChannelQuery(e.target.value)}
+              />
+              <Button
+                variant="outline"
+                disabled={!channelQuery.trim()}
+                onClick={() =>
+                  run(async () => {
+                    await api("/api/telegram/channels/add", {
+                      method: "POST",
+                      body: JSON.stringify({ query: channelQuery.trim() }),
+                    })
+                    setChannelQuery("")
+                  })
+                }
+              >
+                Добавить
+              </Button>
+            </div>
           </div>
           <div className="max-h-56 space-y-2 overflow-auto rounded-lg border border-zinc-800 p-2">
-            {(dialogs.length ? dialogs : channels).map((row) => (
-              <label key={row.id} className="flex items-center gap-2 text-sm">
-                <Checkbox
-                  checked={row.enabled}
-                  onCheckedChange={(value) =>
-                    setDialogs((prev) =>
-                      (prev.length ? prev : channels).map((item) =>
-                        item.id === row.id ? { ...item, enabled: Boolean(value) } : item
-                      )
-                    )
-                  }
-                />
-                <span>{row.title}</span>
-              </label>
-            ))}
+            {channels.length ? (
+              channels.map((row) => (
+                <div key={row.id} className="flex items-center justify-between gap-2 text-sm">
+                  <div className="min-w-0">
+                    <div className="truncate">{row.title}</div>
+                    <div className="truncate font-mono text-xs text-zinc-500">
+                      {row.username ? `@${row.username}` : row.id}
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      run(async () => {
+                        await api(`/api/telegram/channels/${encodeURIComponent(row.id)}`, {
+                          method: "DELETE",
+                        })
+                      })
+                    }
+                  >
+                    <Trash2Icon />
+                  </Button>
+                </div>
+              ))
+            ) : (
+              <p className="px-1 py-2 text-xs text-zinc-500">Добавленных каналов пока нет.</p>
+            )}
           </div>
-          <Button
-            variant="outline"
-            onClick={() =>
-              run(async () => {
-                const source = dialogs.length ? dialogs : channels
-                await api("/api/telegram/channels", {
-                  method: "POST",
-                  body: JSON.stringify({
-                    enabled_ids: source.filter((row) => row.enabled).map((row) => row.id),
-                  }),
-                })
-              })
-            }
-          >
-            Сохранить каналы
-          </Button>
         </CardContent>
       </Card>
 

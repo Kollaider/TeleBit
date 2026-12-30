@@ -11,8 +11,12 @@ from app.ai_parser import parse_signal
 from app.channel_profiler import (
     apply_symbol_aliases,
     extract_leverage,
+    listed_price_multiplier,
+    load_linear_symbols,
+    map_to_listed_symbol,
     match_noise_pattern,
     profile_from_dict,
+    scale_parsed_prices,
     symbol_is_tradable,
 )
 from app.database import db
@@ -25,6 +29,38 @@ log = logging.getLogger("telebit")
 TAKER_FEE = 0.00055
 MAKER_FEE = 0.0002
 _jobs: dict[str, asyncio.Task] = {}
+_progress_state: dict[str, dict[str, Any]] = {}
+
+
+def get_run_progress(run_id: str) -> dict[str, Any] | None:
+    return _progress_state.get(run_id)
+
+
+async def load_trade_klines(run_id: str, msg_id: int) -> dict[str, Any]:
+    row = await db.get_backtest_run(run_id)
+    if row is None:
+        raise ValueError("Прогон не найден")
+    result = row.get("result") or {}
+    trade = next((item for item in (result.get("trades") or []) if int(item.get("msg_id") or 0) == msg_id), None)
+    if trade is None:
+        raise ValueError("Сделка не найдена")
+    start = int(trade.get("signal_ts") or 0)
+    end = int(trade.get("exit_ts") or start)
+    if end < start:
+        end = start
+    pad = 15 * 60
+    candles = await market_data.load_klines(str(trade.get("symbol") or ""), start - pad, end + pad)
+    return {
+        "run_id": run_id,
+        "msg_id": msg_id,
+        "symbol": trade.get("symbol"),
+        "candles": candles,
+    }
+
+
+def _set_run_progress(run_id: str, payload: dict[str, Any]) -> None:
+    if run_id:
+        _progress_state[run_id] = payload
 
 
 def zone_fill_price(side: str, entry_from: float, entry_to: float, mode: str) -> float:
@@ -39,6 +75,10 @@ def candle_touches_zone(candle: dict[str, Any], entry_from: float, entry_to: flo
     low = min(entry_from, entry_to)
     high = max(entry_from, entry_to)
     return float(candle["low"]) <= high and float(candle["high"]) >= low
+
+
+def candle_trades_price(candle: dict[str, Any], price: float) -> bool:
+    return float(candle["low"]) <= float(price) <= float(candle["high"])
 
 
 def simulate_trade(
@@ -75,22 +115,28 @@ def simulate_trade(
     fee_entry = TAKER_FEE
     use_zone = entry_from is not None and entry_to is not None and entry_mode != "market"
 
+    events: list[dict[str, Any]] = [_event("signal", start, None, "Сигнал канала")]
+
     if use_zone:
         deadline = start + zone_ttl_minutes * 60
+        target = zone_fill_price(side, float(entry_from), float(entry_to), zone_fill)
+        events.append(_event("wait_zone", start, None, "Ожидание входа в зону"))
         for candle in ordered:
             ts = int(candle["ts"])
             if ts > deadline:
                 break
-            if candle_touches_zone(candle, float(entry_from), float(entry_to)):
+            if candle_touches_zone(candle, float(entry_from), float(entry_to)) and candle_trades_price(candle, target):
                 fill_ts = ts
-                fill_price = zone_fill_price(side, float(entry_from), float(entry_to), zone_fill)
+                fill_price = target
                 fee_entry = MAKER_FEE
                 break
         if fill_ts is None or fill_price is None:
-            return {
+            expired = {
                 **_empty_trade("expired"),
                 "entry_mode": "zone",
+                "events": events + [_event("expired", deadline, None, "Зона не достигнута за TTL")],
             }
+            return expired
     else:
         candle = by_ts.get(start) or ordered[0]
         fill_ts = int(candle["ts"])
@@ -99,6 +145,8 @@ def simulate_trade(
 
     if fill_price <= 0:
         return _empty_trade("bad_entry")
+
+    events.append(_event("fill", fill_ts, fill_price, "maker" if use_zone else "taker"))
 
     sl = float(stop) if stop is not None else None
     original_tps = [float(value) for value in take_profits if value]
@@ -136,6 +184,7 @@ def simulate_trade(
             fees += TAKER_FEE * portion
             remaining = 0.0
             hits.append("SL")
+            events.append(_event("sl", ts, sl, "Стоп-лосс"))
             exit_reason = "sl"
             exit_price = sl
             break
@@ -155,6 +204,7 @@ def simulate_trade(
                 fees += TAKER_FEE * portion
                 remaining -= portion
                 hits.append(label)
+                events.append(_event(label.lower(), ts, tp, f"Тейк-профит {index + 1}"))
                 exit_price = tp
                 if (
                     breakeven_enabled
@@ -166,6 +216,7 @@ def simulate_trade(
                     sl = _be_stop(side, fill_price, breakeven_offset_percent)
                     be_armed = True
                     hits.append("BE")
+                    events.append(_event("be", ts, sl, "Стоп перенесён в безубыток"))
             tps = [tp for i, tp in enumerate(original_tps) if f"TP{i + 1}" not in hits]
             if remaining <= 1e-12:
                 exit_reason = "tp"
@@ -178,6 +229,7 @@ def simulate_trade(
                 sl = _be_stop(side, fill_price, breakeven_offset_percent)
                 be_armed = True
                 hits.append("BE")
+                events.append(_event("be", ts, sl, "Стоп перенесён в безубыток"))
 
         if ts >= hold_deadline:
             break
@@ -188,6 +240,7 @@ def simulate_trade(
         remaining = 0.0
         if exit_reason == "timeout":
             hits.append("TIMEOUT")
+            events.append(_event("timeout", exit_ts, exit_price, "Закрытие по таймауту"))
 
     net = (realized - fees) * max(1, leverage) * 100.0
     status = "closed_win" if net > 0 else "closed_loss"
@@ -206,6 +259,9 @@ def simulate_trade(
         "fees_pct": round(fees * 100.0, 6),
         "pnl_pct": round(net, 6),
         "be_armed": be_armed,
+        "events": events,
+        "stop": stop,
+        "take_profits": original_tps,
     }
 
 
@@ -223,7 +279,69 @@ def _empty_trade(reason: str) -> dict[str, Any]:
         "fees_pct": 0.0,
         "pnl_pct": 0.0,
         "be_armed": False,
+        "events": [],
+        "stop": None,
+        "take_profits": [],
     }
+
+
+def _event(kind: str, ts: int | None, price: float | None, note: str) -> dict[str, Any]:
+    return {"kind": kind, "ts": ts, "price": price, "note": note}
+
+
+def classify_channel_update(text: str) -> str:
+    upper = (text or "").upper()
+    if "СТОП" in upper or "STOP" in upper:
+        return "sl"
+    if "БЕЗУБЫТ" in upper or "BREAKEVEN" in upper:
+        return "be"
+    if "ТЕЙК" in upper or "TAKE" in upper or "TP" in upper:
+        return "tp"
+    return "other"
+
+
+def compare_channel_result(updates: list[dict[str, Any]], exit_reason: str, hits: list[str]) -> str:
+    kinds = {classify_channel_update(str(item.get("text") or "")) for item in updates}
+    kinds.discard("other")
+    if not kinds:
+        return "unknown"
+    backtest_tp = exit_reason == "tp" or any(str(hit).startswith("TP") for hit in hits)
+    backtest_sl = exit_reason == "sl" or "SL" in hits
+    if "tp" in kinds and backtest_sl and not backtest_tp:
+        return "mismatch"
+    if "sl" in kinds and backtest_tp and not backtest_sl:
+        return "mismatch"
+    if "tp" in kinds and backtest_tp:
+        return "match"
+    if "sl" in kinds and backtest_sl:
+        return "match"
+    return "unknown"
+
+
+def collect_channel_updates(
+    messages: list[dict[str, Any]],
+    *,
+    msg_id: int,
+    symbol: str,
+    start_ts: int,
+    end_ts: int,
+) -> list[dict[str, Any]]:
+    base = (symbol or "").upper().replace("USDT", "")
+    updates: list[dict[str, Any]] = []
+    for item in messages:
+        item_id = int(item["msg_id"])
+        if item_id == msg_id:
+            continue
+        ts = int(item["date_unixtime"])
+        text = str(item["text"])
+        reply = item.get("reply_to_msg_id")
+        same_reply = reply is not None and int(reply) == msg_id
+        in_window = start_ts <= ts <= max(end_ts, start_ts)
+        mentions = bool(base) and (base in text.upper() or (symbol or "").upper() in text.upper())
+        kind = classify_channel_update(text)
+        if same_reply or (in_window and mentions and kind != "other"):
+            updates.append({"msg_id": item_id, "ts": ts, "text": text, "kind": kind})
+    return updates
 
 
 def _hit_sl(side: str, high: float, low: float, stop: float) -> bool:
@@ -292,12 +410,16 @@ async def _run_backtest_job(run_id: str, params: dict[str, Any]) -> None:
         await hub.broadcast("backtest_progress", {"run_id": run_id, "stage": "parse", "pct": 2})
         result = await run_backtest(params, run_id=run_id)
         await db.update_backtest_run(run_id, status="done", result=result)
-        await hub.broadcast("backtest_progress", {"run_id": run_id, "stage": "done", "pct": 100})
+        done_state = {"run_id": run_id, "stage": "done", "pct": 100}
+        _set_run_progress(run_id, done_state)
+        await hub.broadcast("backtest_progress", done_state)
         await hub.broadcast("backtest_done", {"run_id": run_id, "result": result})
     except Exception as exc:
         log.exception("Бэктест %s завершился ошибкой", run_id)
         await db.update_backtest_run(run_id, status="error", error=str(exc))
-        await hub.broadcast("backtest_progress", {"run_id": run_id, "stage": "error", "pct": 100, "error": str(exc)})
+        err_state = {"run_id": run_id, "stage": "error", "pct": 100, "error": str(exc)}
+        _set_run_progress(run_id, err_state)
+        await hub.broadcast("backtest_progress", err_state)
         await hub.emit_log("ERROR", f"Бэктест: {exc}")
     finally:
         _jobs.pop(run_id, None)
@@ -315,12 +437,19 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
         raise ValueError("Сначала выполните калибровку канала")
     channel_id = profile.channel_id
     history_limit = int(params.get("history_limit") or 0)
-    messages = await db.list_channel_history(channel_id, history_limit)
+    history_days = int(params.get("history_days") or 0)
+    since_ts = 0
+    if history_days > 0:
+        latest_ts = await db.channel_history_latest_ts(channel_id)
+        if latest_ts:
+            since_ts = latest_ts - history_days * 24 * 3600
+    messages = await db.list_channel_history(channel_id, history_limit, since_ts)
     if not messages:
         raise ValueError("Нет сохранённой истории канала для бэктеста")
 
     settings = await db.public_settings()
     api_key = await db.get_setting("xai_api_key")
+    instruments = await load_linear_symbols()
     parsed_signals: list[dict[str, Any]] = []
     noise_rows: list[dict[str, Any]] = []
 
@@ -347,7 +476,12 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             symbol_aliases=profile.symbol_aliases,
         )
         if parsed.symbol:
+            raw_symbol = parsed.symbol
             parsed.symbol = apply_symbol_aliases(parsed.symbol, profile.symbol_aliases)
+            listed, listed_status = map_to_listed_symbol(parsed.symbol, instruments)
+            if listed_status != "unmapped":
+                parsed.symbol = listed
+            scale_parsed_prices(parsed, listed_price_multiplier(raw_symbol, parsed.symbol))
         if parsed.ignored or parsed.action != "NEW_ORDER" or not parsed.side or not parsed.symbol:
             noise_rows.append(
                 {
@@ -357,7 +491,7 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
                 }
             )
             continue
-        if not symbol_is_tradable(profile, parsed.symbol):
+        if parsed.symbol not in instruments or not symbol_is_tradable(profile, parsed.symbol):
             noise_rows.append(
                 {
                     "msg_id": item["msg_id"],
@@ -387,10 +521,9 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             }
         )
         if run_id and index % 25 == 0:
-            await hub.broadcast(
-                "backtest_progress",
-                {"run_id": run_id, "stage": "parse", "pct": min(35, 5 + int(index / total * 30))},
-            )
+            payload = {"run_id": run_id, "stage": "parse", "pct": min(35, 5 + int(index / total * 30))}
+            _set_run_progress(run_id, payload)
+            await hub.broadcast("backtest_progress", payload)
 
     windows: dict[str, list[tuple[int, int]]] = {}
     hold_hours = int(params.get("hold_hours") or 168)
@@ -407,24 +540,31 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
         end = max(pair[1] for pair in windows[symbol])
 
         async def _progress(payload: dict[str, Any], current=symbol, current_idx=idx) -> None:
-            pct = 35 + int(current_idx / max(1, len(symbols)) * 40)
-            await hub.broadcast(
-                "klines_progress",
-                {
-                    "run_id": run_id,
-                    "symbol": current,
-                    "index": current_idx,
-                    "total": len(symbols),
-                    "pct": pct,
-                    **payload,
-                },
-            )
-            await hub.broadcast(
-                "backtest_progress",
-                {"run_id": run_id, "stage": "klines", "pct": pct, "symbol": current},
-            )
+            missing = float(payload.get("missing") or 0)
+            done = float(payload.get("done") or 0)
+            frac = 1.0 if missing <= 0 else min(1.0, done / missing)
+            pct = 35 + int(((current_idx - 1) + frac) / max(1, len(symbols)) * 40)
+            state = {
+                "run_id": run_id,
+                "stage": "klines",
+                "pct": pct,
+                "symbol": current,
+                "index": current_idx,
+                "total": len(symbols),
+                "missing": int(missing),
+                "done": int(done),
+            }
+            _set_run_progress(run_id, state)
+            await hub.broadcast("klines_progress", {**state, **payload, "pct": pct})
+            await hub.broadcast("backtest_progress", state)
 
-        await ensure_klines(symbol, start, end, progress=_progress if run_id else None)
+        if run_id:
+            await _progress({"missing": 1, "done": 0})
+        try:
+            await ensure_klines(symbol, start, end, progress=_progress if run_id else None)
+        except Exception as exc:
+            log.warning("Котировки %s недоступны: %s", symbol, exc)
+            await hub.emit_log("WARNING", f"Бэктест: котировки {symbol} недоступны, пара пропущена")
 
     trades: list[dict[str, Any]] = []
     zone_fill = str(params.get("zone_fill") or "mid")
@@ -453,6 +593,13 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             breakeven_offset_percent=float(settings["breakeven_offset_percent"]),
             hold_hours=hold_hours,
         )
+        updates = collect_channel_updates(
+            messages,
+            msg_id=int(item["msg_id"]),
+            symbol=parsed.symbol,
+            start_ts=start,
+            end_ts=int(sim.get("exit_ts") or end),
+        )
         trades.append(
             {
                 "msg_id": item["msg_id"],
@@ -460,7 +607,11 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
                 "symbol": parsed.symbol,
                 "side": parsed.side,
                 "parser": item["parser"],
-                "text": item["text"][:240],
+                "text": item["text"],
+                "entry_from": parsed.entry_from,
+                "entry_to": parsed.entry_to,
+                "channel_updates": updates,
+                "compare": compare_channel_result(updates, str(sim.get("exit_reason") or ""), list(sim.get("hits") or [])),
                 **sim,
             }
         )
@@ -484,6 +635,7 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             "zone_ttl_minutes": ttl,
             "zone_fill": zone_fill,
             "history_limit": history_limit,
+            "history_days": history_days,
             "hold_hours": hold_hours,
         },
     }

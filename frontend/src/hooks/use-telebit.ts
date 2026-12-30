@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { toast } from "sonner"
 
 import { api } from "@/lib/api"
 import type {
@@ -15,10 +16,50 @@ import type {
   KlinesProgress,
 } from "@/lib/types"
 
+const TOAST_MS = 30000
+
+function notifyLog(row: LogRow) {
+  const text = row.message || ""
+  if (!text) return
+  if (row.level === "ERROR") {
+    toast.error(text, { duration: TOAST_MS })
+    return
+  }
+  if (row.level === "WARNING") {
+    toast.warning(text, { duration: TOAST_MS })
+    return
+  }
+  if (/^(Bybit:|Разбор|Сигнал|Добавлен канал|Канал )/.test(text)) {
+    toast(text, { duration: TOAST_MS })
+  }
+}
+
+function notifyTradeEvent(kind: string, payload: unknown) {
+  const data = (payload || {}) as {
+    symbol?: string
+    side?: string
+    status?: string
+    action?: string
+  }
+  if (!data.symbol) return
+  const side = data.side === "SELL" || data.side === "Sell" ? "SHORT" : "LONG"
+  if (kind === "trade") {
+    const failed = data.status === "error"
+    const text = `${data.symbol} ${side}: ${data.status || data.action || "сделка"}`
+    if (failed) toast.error(text, { duration: TOAST_MS })
+    else toast.success(text, { duration: TOAST_MS })
+    return
+  }
+  toast(`Сигнал ${data.symbol} ${side}`, { duration: TOAST_MS })
+}
+
 const EMPTY_STATS: DashboardStats = {
   total_signals: 0,
   open_positions: 0,
   pnl_usdt: 0,
+  pnl_today: 0,
+  pnl_week: 0,
+  pnl_month: 0,
   winrate: 0,
 }
 
@@ -65,7 +106,24 @@ export function useTelebit() {
   }, [])
 
   useEffect(() => {
-    refresh().catch((err: Error) => setError(err.message))
+    let cancelled = false
+    let timer = 0
+    const load = () => {
+      refresh().catch((err: Error) => {
+        if (cancelled) return
+        setError(err.message)
+        timer = window.setTimeout(load, 1500)
+      })
+    }
+    load()
+    const poll = window.setInterval(() => {
+      refresh().catch(() => undefined)
+    }, 5000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      window.clearInterval(poll)
+    }
   }, [refresh])
 
   useEffect(() => {
@@ -76,7 +134,10 @@ export function useTelebit() {
 
     const connect = () => {
       socket = new WebSocket(`${proto}://${location.host}/ws`)
-      socket.onopen = () => setOnline(true)
+      socket.onopen = () => {
+        setOnline(true)
+        refresh().catch(() => undefined)
+      }
       socket.onclose = () => {
         setOnline(false)
         if (!closed) timer = window.setTimeout(connect, 1500)
@@ -92,13 +153,19 @@ export function useTelebit() {
           setTelegram(payload.telegram)
           setBybit(payload.bybit)
           setStats(payload.stats)
+          setError("")
         } else if (msg.type === "auth" || msg.type === "qr") {
           refresh().catch(() => undefined)
         } else if (msg.type === "log") {
-          setLogs((prev) => [...prev.slice(-199), msg.payload as LogRow])
+          const row = msg.payload as LogRow
+          setLogs((prev) => [...prev.slice(-199), row])
+          notifyLog(row)
         } else if (msg.type === "stats") {
           setStats(msg.payload as DashboardStats)
+        } else if (msg.type === "bybit") {
+          setBybit(msg.payload as BybitStatus)
         } else if (msg.type === "signal" || msg.type === "trade") {
+          notifyTradeEvent(msg.type, msg.payload)
           refresh().catch(() => undefined)
         } else if (msg.type === "klines_progress") {
           setKlinesProgress(msg.payload as KlinesProgress)

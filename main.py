@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api_routes import router
 from app.config import STATIC_DIR, ensure_data_dirs, host, port
+from app.bybit_trader import bybit_trader
 from app.database import db
 from app.market_data import market_data
 from app.telegram_worker import telegram_worker
@@ -27,11 +28,14 @@ async def lifespan(_app: FastAPI):
     """Открывает базу, хаб логов и восстанавливает Telegram-сессию."""
     ensure_data_dirs()
     await db.connect()
+    await db.fail_stale_backtest_runs()
     await market_data.connect()
     hub.set_log_sink(db.add_log)
     await hub.emit_log("INFO", "TeleBit запущен.")
     await telegram_worker.restore()
+    bybit_trader.start_monitor()
     yield
+    await bybit_trader.stop_monitor()
     await telegram_worker.disconnect()
     await market_data.close()
     await db.close()

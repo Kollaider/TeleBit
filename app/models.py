@@ -72,6 +72,10 @@ class ChannelSelectionIn(BaseModel):
     enabled_ids: list[str] = Field(default_factory=list)
 
 
+class ChannelAddIn(BaseModel):
+    query: str = ""
+
+
 class BybitKeysIn(BaseModel):
     api_key: str = ""
     api_secret: str = ""
@@ -82,7 +86,7 @@ class TradeSettingsIn(BaseModel):
     xai_api_key: str = ""
     grok_model: str = "grok-3-mini"
     llm_enabled: bool = True
-    risk_mode: Literal["usdt", "percent"] = "usdt"
+    risk_mode: Literal["usdt", "percent"] = "percent"
     risk_usdt: float = 10.0
     risk_percent: float = 1.0
     leverage: int = 10
@@ -144,6 +148,7 @@ class BacktestRunIn(BaseModel):
     zone_ttl_minutes: int = 240
     zone_fill: Literal["mid", "edge"] = "mid"
     history_limit: int = 0
+    history_days: int = 0
     hold_hours: int = 168
 
     @field_validator("zone_ttl_minutes")
@@ -155,6 +160,11 @@ class BacktestRunIn(BaseModel):
     @classmethod
     def _hold_range(cls, value: int) -> int:
         return max(1, min(24 * 30, int(value)))
+
+    @field_validator("history_days")
+    @classmethod
+    def _history_days_range(cls, value: int) -> int:
+        return max(0, min(3650, int(value)))
 
 
 class StatusOut(BaseModel):

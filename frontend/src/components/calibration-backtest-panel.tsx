@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts"
-import { FileJsonIcon, PlayIcon, UploadIcon } from "lucide-react"
+import { ChevronDownIcon, FileJsonIcon, PlayIcon, UploadIcon } from "lucide-react"
 
+import { BacktestReplay } from "@/components/backtest-replay"
 import { api } from "@/lib/api"
+import { zeroSplitOffset } from "@/lib/chart-zero"
 import type {
   BacktestProgress,
   BacktestResult,
@@ -16,6 +18,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -27,6 +30,11 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from "@/components/ui/chart"
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Progress } from "@/components/ui/progress"
@@ -51,6 +59,9 @@ import { Textarea } from "@/components/ui/textarea"
 const chartConfig = {
   equity: { label: "Equity %", color: "#10b981" },
 } satisfies ChartConfig
+
+const EQUITY_GREEN = "#10b981"
+const EQUITY_RED = "#f43f5e"
 
 async function parseError(response: Response): Promise<string> {
   const data = (await response.json().catch(() => ({}))) as {
@@ -93,8 +104,13 @@ export function CalibrationBacktestPanel({
   const [ttl, setTtl] = useState(240)
   const [zoneFill, setZoneFill] = useState<"mid" | "edge">("mid")
   const [historyLimit, setHistoryLimit] = useState(0)
+  const [historyDays, setHistoryDays] = useState(7)
   const [runId, setRunId] = useState("")
   const [result, setResult] = useState<BacktestResult | null>(null)
+  const [promptOpen, setPromptOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [polledProgress, setPolledProgress] = useState<BacktestProgress | null>(null)
+  const [focusMsgId, setFocusMsgId] = useState<number | null>(null)
 
   const enabledChannels = useMemo(
     () => channels.filter((item) => item.enabled),
@@ -127,6 +143,8 @@ export function CalibrationBacktestPanel({
         sessionStorage.removeItem("telebit.backtest")
       }
     }
+    const savedRun = sessionStorage.getItem("telebit.backtest.run")
+    if (savedRun) setRunId(savedRun)
   }, [])
 
   useEffect(() => {
@@ -136,27 +154,33 @@ export function CalibrationBacktestPanel({
   useEffect(() => {
     if (!runId) return
     let cancelled = false
+    let timer = 0
     const tick = async () => {
       try {
         const data = await api<{
           status: string
           result: BacktestResult | null
           error?: string | null
+          progress?: BacktestProgress | null
         }>(`/api/backtest/${runId}`)
         if (cancelled) return
+        if (data.progress) setPolledProgress(data.progress)
         if (data.status === "done" && data.result) {
           setResult(data.result)
           sessionStorage.setItem("telebit.backtest", JSON.stringify(data.result))
+          sessionStorage.setItem("telebit.backtest.run", runId)
           setBusy("")
+          window.clearInterval(timer)
         } else if (data.status === "error") {
           setError(data.error || "Бэктест завершился ошибкой")
           setBusy("")
+          window.clearInterval(timer)
         }
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
       }
     }
-    const timer = window.setInterval(() => {
+    timer = window.setInterval(() => {
       tick().catch(() => undefined)
     }, 1500)
     tick().catch(() => undefined)
@@ -166,10 +190,24 @@ export function CalibrationBacktestPanel({
     }
   }, [runId])
 
+  const liveProgress = backtestProgress || polledProgress
   const progressPct = Math.max(
-    backtestProgress?.pct || 0,
+    liveProgress?.pct || 0,
     klinesProgress?.pct || 0,
+    polledProgress?.pct || 0,
   )
+  const progressLabel = [
+    liveProgress?.stage || klinesProgress?.symbol || "ожидание",
+    liveProgress?.index && liveProgress?.total
+      ? `${liveProgress.index}/${liveProgress.total}`
+      : "",
+    liveProgress?.symbol || klinesProgress?.symbol || "",
+    liveProgress?.missing
+      ? `${liveProgress.done || 0}/${liveProgress.missing} свечей`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ")
 
   async function analyzeFile(file: File) {
     setError("")
@@ -241,6 +279,7 @@ export function CalibrationBacktestPanel({
     setError("")
     setBusy("backtest")
     setResult(null)
+    setPolledProgress({ stage: "parse", pct: 2 })
     try {
       const data = await api<{ run_id: string }>("/api/backtest/run", {
         method: "POST",
@@ -249,6 +288,7 @@ export function CalibrationBacktestPanel({
           zone_ttl_minutes: ttl,
           zone_fill: zoneFill,
           history_limit: historyLimit,
+          history_days: historyDays,
           hold_hours: 168,
         }),
       })
@@ -263,6 +303,9 @@ export function CalibrationBacktestPanel({
     date: String(point.ts || index),
     equity: point.equity,
   }))
+  const equityZeroOffset = zeroSplitOffset(equityData.map((point) => point.equity))
+  const availablePairs = profile?.detected_symbols.filter((item) => item.status !== "unmapped").length || 0
+  const missingPairs = profile?.detected_symbols.filter((item) => item.status === "unmapped").length || 0
 
   return (
     <div className="flex flex-col gap-3 px-4 lg:px-6">
@@ -336,58 +379,92 @@ export function CalibrationBacktestPanel({
 
       {profile ? (
         <Card className="border-zinc-800 bg-zinc-900/50 shadow-none">
-          <CardHeader>
-            <CardTitle>Профиль канала</CardTitle>
-            <CardDescription>
-              {profile.title} · сообщений в истории:{" "}
-              <span className="font-mono tabular-nums">{profile.history_count}</span>
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex flex-wrap gap-2">
-              {profile.detected_symbols.map((item) => (
-                <Badge
-                  key={`${item.raw}-${item.symbol}`}
-                  variant="outline"
-                  className={
-                    item.status === "unmapped"
-                      ? "border-rose-500/40 text-rose-500"
-                      : "border-emerald-500/40 text-emerald-500"
-                  }
-                >
-                  <span className="font-mono tabular-nums">{item.symbol || item.raw}</span>
-                  <span className="text-zinc-400">{statusLabel(item.status)}</span>
-                </Badge>
-              ))}
-            </div>
-            <div>
-              <Label>Правила шума</Label>
-              <ScrollArea className="mt-1 h-24 rounded-md border border-zinc-800 p-2">
-                <ul className="space-y-1 text-xs text-zinc-300">
-                  {profile.noise_patterns.map((pattern) => (
-                    <li key={pattern} className="font-mono">
-                      {pattern}
-                    </li>
+          <Collapsible open={profileOpen} onOpenChange={setProfileOpen}>
+            <CardHeader>
+              <CardTitle>Профиль канала</CardTitle>
+              <CardDescription>
+                {profile.title} · сообщ.:{" "}
+                <span className="font-mono tabular-nums">{profile.history_count}</span>
+                {!profileOpen ? (
+                  <>
+                    {" · "}на Bybit:{" "}
+                    <span className="font-mono tabular-nums text-emerald-500">{availablePairs}</span>
+                    {" · "}нет:{" "}
+                    <span className="font-mono tabular-nums text-rose-500">{missingPairs}</span>
+                  </>
+                ) : null}
+              </CardDescription>
+              <CardAction>
+                <CollapsibleTrigger asChild>
+                  <Button variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs text-zinc-400">
+                    {profileOpen ? "Свернуть" : "Развернуть"}
+                    <ChevronDownIcon
+                      className={`size-4 transition-transform ${profileOpen ? "rotate-180" : ""}`}
+                    />
+                  </Button>
+                </CollapsibleTrigger>
+              </CardAction>
+            </CardHeader>
+            <CollapsibleContent>
+              <CardContent className="flex flex-col gap-3">
+                <div className="flex flex-wrap gap-2">
+                  {profile.detected_symbols.map((item) => (
+                    <Badge
+                      key={`${item.raw}-${item.symbol}`}
+                      variant="outline"
+                      className={
+                        item.status === "unmapped"
+                          ? "border-rose-500/40 text-rose-500"
+                          : "border-emerald-500/40 text-emerald-500"
+                      }
+                    >
+                      <span className="font-mono tabular-nums">{item.symbol || item.raw}</span>
+                      <span className="text-zinc-400">{statusLabel(item.status)}</span>
+                    </Badge>
                   ))}
-                </ul>
-              </ScrollArea>
-            </div>
-            <div className="grid gap-1">
-              <Label>AI-промпт канала</Label>
-              <Textarea
-                value={prompt}
-                onChange={(event) => setPrompt(event.target.value)}
-                className="min-h-40 font-mono text-xs"
-              />
-            </div>
-            <Button
-              variant="outline"
-              disabled={busy !== ""}
-              onClick={() => saveProfile().catch(() => undefined)}
-            >
-              Сохранить профиль
-            </Button>
-          </CardContent>
+                </div>
+                <div>
+                  <Label>Правила шума</Label>
+                  <ScrollArea className="mt-1 h-24 rounded-md border border-zinc-800 p-2">
+                    <ul className="space-y-1 text-xs text-zinc-300">
+                      {profile.noise_patterns.map((pattern) => (
+                        <li key={pattern} className="font-mono">
+                          {pattern}
+                        </li>
+                      ))}
+                    </ul>
+                  </ScrollArea>
+                </div>
+                <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="grid gap-1">
+                  <CollapsibleTrigger asChild>
+                    <Button variant="ghost" className="h-8 justify-between px-0 hover:bg-transparent">
+                      <Label className="cursor-pointer">AI-промпт канала</Label>
+                      <span className="flex items-center gap-1 text-xs text-zinc-400">
+                        {promptOpen ? "Свернуть" : "Развернуть"}
+                        <ChevronDownIcon
+                          className={`size-4 transition-transform ${promptOpen ? "rotate-180" : ""}`}
+                        />
+                      </span>
+                    </Button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <Textarea
+                      value={prompt}
+                      onChange={(event) => setPrompt(event.target.value)}
+                      className="min-h-40 font-mono text-xs"
+                    />
+                  </CollapsibleContent>
+                </Collapsible>
+                <Button
+                  variant="outline"
+                  disabled={busy !== ""}
+                  onClick={() => saveProfile().catch(() => undefined)}
+                >
+                  Сохранить профиль
+                </Button>
+              </CardContent>
+            </CollapsibleContent>
+          </Collapsible>
         </Card>
       ) : null}
 
@@ -422,6 +499,22 @@ export function CalibrationBacktestPanel({
               </Select>
             </div>
             <div className="grid gap-1">
+              <Label>Период</Label>
+              <Select
+                value={String(historyDays)}
+                onValueChange={(value) => setHistoryDays(Number(value) || 0)}
+              >
+                <SelectTrigger className="w-40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="7">Неделя</SelectItem>
+                  <SelectItem value="30">Месяц</SelectItem>
+                  <SelectItem value="0">Вся история</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1">
               <Label>Лимит истории</Label>
               <Input
                 type="number"
@@ -438,10 +531,7 @@ export function CalibrationBacktestPanel({
           {busy === "backtest" || progressPct > 0 ? (
             <div className="grid gap-1">
               <div className="flex justify-between text-xs text-zinc-400">
-                <span>
-                  {backtestProgress?.stage || "ожидание"}
-                  {klinesProgress?.symbol ? ` · ${klinesProgress.symbol}` : ""}
-                </span>
+                <span>{progressLabel}</span>
                 <span className="font-mono tabular-nums">{progressPct}%</span>
               </div>
               <Progress value={progressPct} className="h-1.5 bg-zinc-800" />
@@ -463,6 +553,14 @@ export function CalibrationBacktestPanel({
             <StatCard label="Сделок" value={String(result.trades_closed)} />
           </div>
 
+          {runId ? (
+            <BacktestReplay trades={result.trades} focusMsgId={focusMsgId} />
+          ) : (
+            <p className="text-sm text-zinc-400">
+              Перезапустите бэктест, чтобы открыть последовательный реплей сделок.
+            </p>
+          )}
+
           <Card className="border-zinc-800 bg-zinc-900/50 shadow-none">
             <CardHeader>
               <CardTitle>Кривая доходности</CardTitle>
@@ -471,21 +569,40 @@ export function CalibrationBacktestPanel({
             <CardContent>
               <ChartContainer config={chartConfig} className="aspect-auto h-[240px] w-full">
                 <AreaChart data={equityData}>
+                  <defs>
+                    <linearGradient id="fillEquityZero" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={EQUITY_GREEN} stopOpacity={0.35} />
+                      <stop offset={`${equityZeroOffset * 100}%`} stopColor={EQUITY_GREEN} stopOpacity={0.08} />
+                      <stop offset={`${equityZeroOffset * 100}%`} stopColor={EQUITY_RED} stopOpacity={0.08} />
+                      <stop offset="100%" stopColor={EQUITY_RED} stopOpacity={0.35} />
+                    </linearGradient>
+                    <linearGradient id="strokeEquityZero" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={EQUITY_GREEN} />
+                      <stop offset={`${equityZeroOffset * 100}%`} stopColor={EQUITY_GREEN} />
+                      <stop offset={`${equityZeroOffset * 100}%`} stopColor={EQUITY_RED} />
+                      <stop offset="100%" stopColor={EQUITY_RED} />
+                    </linearGradient>
+                  </defs>
                   <CartesianGrid vertical={false} />
                   <XAxis dataKey="date" hide />
                   <YAxis
                     tickLine={false}
                     axisLine={false}
-                    width={48}
+                    width={64}
+                    domain={[
+                      (dataMin: number) => Math.min(0, dataMin),
+                      (dataMax: number) => Math.max(0, dataMax),
+                    ]}
+                    tickFormatter={(value) => `${Number(value).toFixed(0)}%`}
                     tick={{ className: "font-mono tabular-nums" }}
                   />
                   <ChartTooltip content={<ChartTooltipContent />} />
                   <Area
                     dataKey="equity"
                     type="natural"
-                    fill="var(--color-equity)"
-                    stroke="var(--color-equity)"
-                    fillOpacity={0.2}
+                    fill="url(#fillEquityZero)"
+                    stroke="url(#strokeEquityZero)"
+                    fillOpacity={1}
                   />
                 </AreaChart>
               </ChartContainer>
@@ -511,7 +628,11 @@ export function CalibrationBacktestPanel({
                 </TableHeader>
                 <TableBody>
                   {result.trades.map((trade: BacktestTrade) => (
-                    <TableRow key={`${trade.msg_id}-${trade.symbol}`}>
+                    <TableRow
+                      key={`${trade.msg_id}-${trade.symbol}`}
+                      className="cursor-pointer"
+                      onClick={() => setFocusMsgId(trade.msg_id)}
+                    >
                       <TableCell className="font-mono tabular-nums">
                         {trade.signal_ts
                           ? new Date(trade.signal_ts * 1000).toLocaleString("ru-RU")

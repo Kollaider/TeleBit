@@ -10,7 +10,14 @@ from typing import Any
 
 from app.ai_parser import parse_signal
 from app.bybit_trader import bybit_trader
-from app.channel_profiler import apply_symbol_aliases, profile_from_dict, symbol_is_tradable
+from app.channel_profiler import (
+    apply_symbol_aliases,
+    extract_leverage,
+    listed_price_multiplier,
+    profile_from_dict,
+    scale_parsed_prices,
+    symbol_is_tradable,
+)
 from app.database import db, utc_now
 from app.models import ParsedSignal
 from app.noise import is_noise, is_signal_candidate, noise_reason, profile_noise_reason
@@ -89,10 +96,12 @@ async def ingest_message(*, text: str, source: dict[str, Any], event_kind: str =
         symbol_aliases=profile.symbol_aliases if profile else None,
     )
     if parsed.symbol:
+        raw_symbol = parsed.symbol
         parsed.symbol = apply_symbol_aliases(
             parsed.symbol,
             profile.symbol_aliases if profile else None,
         ) or canonical_instrument(parsed.symbol)
+        scale_parsed_prices(parsed, listed_price_multiplier(raw_symbol, parsed.symbol))
     parser_kind = "llm" if used_llm or parsed.parser == "llm" else "regex"
     await hub.emit_log(
         "INFO",
@@ -211,7 +220,8 @@ async def ingest_message(*, text: str, source: dict[str, Any], event_kind: str =
         skip_reason="",
         parsed_json=_snapshot(parsed),
     )
-    trade = await bybit_trader.execute_signal(parsed, signal_id)
+    leverage = extract_leverage(text) or (profile.default_leverage if profile else None)
+    trade = await bybit_trader.execute_signal(parsed, signal_id, leverage=leverage)
     stats = await db.dashboard_stats()
     signal_payload = {
         "signal_id": signal_id,

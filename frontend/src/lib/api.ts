@@ -4,6 +4,9 @@ async function parseError(response: Response): Promise<string> {
     message?: unknown
   }
   const detail = data.detail ?? data.message ?? response.statusText
+  if (response.status === 502 || detail === "Bad Gateway") {
+    return "Сервер API временно недоступен"
+  }
   return typeof detail === "string" ? detail : JSON.stringify(detail)
 }
 

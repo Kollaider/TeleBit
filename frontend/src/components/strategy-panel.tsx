@@ -32,7 +32,7 @@ export function StrategyPanel({
     xai_api_key: "",
     grok_model: "grok-3-mini",
     llm_enabled: true,
-    risk_mode: "usdt",
+    risk_mode: "percent",
     risk_usdt: 10,
     risk_percent: 1,
     leverage: 10,

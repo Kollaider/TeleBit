@@ -1,6 +1,7 @@
 import { useMemo, useState, type CSSProperties } from "react"
 
 import { AssetsPanel } from "@/components/assets-panel"
+import { PositionsPanel } from "@/components/positions-panel"
 import { AppSidebar } from "@/components/app-sidebar"
 import { CalibrationBacktestPanel } from "@/components/calibration-backtest-panel"
 import { ChartAreaInteractive } from "@/components/chart-area-interactive"
@@ -55,6 +56,9 @@ function App() {
                   <SectionCards stats={state.stats} />
                   <div className="px-4 lg:px-6">
                     <AssetsPanel bybit={state.bybit} />
+                  </div>
+                  <div className="px-4 lg:px-6">
+                    <PositionsPanel bybit={state.bybit} onRefresh={state.refresh} />
                   </div>
                   <div className="px-4 lg:px-6">
                     <ChartAreaInteractive data={state.pnlSeries} />
