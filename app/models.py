@@ -84,6 +84,9 @@ class BybitKeysIn(BaseModel):
 
 class TradeSettingsIn(BaseModel):
     xai_api_key: str = ""
+    deepseek_api_key: str = ""
+    llm_api_key: str = ""
+    llm_provider: str = "grok"
     grok_model: str = "grok-3-mini"
     llm_enabled: bool = True
     risk_mode: Literal["usdt", "percent"] = "percent"

@@ -29,7 +29,8 @@ export function StrategyPanel({
   onRefresh: () => Promise<void>
 }) {
   const [form, setForm] = useState({
-    xai_api_key: "",
+    llm_api_key: "",
+    llm_provider: "grok",
     grok_model: "grok-3-mini",
     llm_enabled: true,
     risk_mode: "percent",
@@ -47,6 +48,7 @@ export function StrategyPanel({
     if (!settings) return
     setForm((prev) => ({
       ...prev,
+      llm_provider: settings.llm_provider || "grok",
       grok_model: settings.grok_model,
       llm_enabled: settings.llm_enabled,
       risk_mode: settings.risk_mode,
@@ -155,7 +157,7 @@ export function StrategyPanel({
                     method: "POST",
                     body: JSON.stringify(form),
                   })
-                  setForm({ ...form, xai_api_key: "" })
+                  setForm({ ...form, llm_api_key: "" })
                   await onRefresh()
                   setMessage("Настройки сохранены.")
                 } catch (err) {

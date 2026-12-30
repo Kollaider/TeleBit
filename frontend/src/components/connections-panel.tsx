@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Trash2Icon } from "lucide-react"
 
 import { api } from "@/lib/api"
@@ -16,11 +16,29 @@ import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+
+const PROVIDER_LABELS: Record<string, string> = {
+  grok: "Grok",
+  deepseek: "DeepSeek",
+}
+
+function modelsForProvider(models: string[], provider: string) {
+  if (provider === "deepseek") {
+    return models.filter((model) => model.startsWith("deepseek-"))
+  }
+  return models.filter((model) => !model.startsWith("deepseek-"))
+}
+
+function defaultModel(provider: string) {
+  return provider === "deepseek" ? "deepseek-flash" : "grok-3-mini"
+}
 
 export function ConnectionsPanel({
   telegram,
@@ -43,11 +61,29 @@ export function ConnectionsPanel({
   const [bybitKey, setBybitKey] = useState("")
   const [bybitSecret, setBybitSecret] = useState("")
   const [demo, setDemo] = useState(bybit?.demo ?? settings?.bybit_demo ?? true)
-  const [xaiKey, setXaiKey] = useState("")
+  const [llmKey, setLlmKey] = useState("")
+  const [llmProvider, setLlmProvider] = useState(settings?.llm_provider || "grok")
   const [grokModel, setGrokModel] = useState(settings?.grok_model || "grok-3-mini")
   const [llmEnabled, setLlmEnabled] = useState(settings?.llm_enabled ?? true)
   const [channelQuery, setChannelQuery] = useState("")
   const [message, setMessage] = useState("")
+  const llmHydrated = useRef(false)
+  const providerModels = modelsForProvider(models, llmProvider)
+  const savedProvider = settings?.llm_provider || "grok"
+  const llmPayload = {
+    llm_api_key: llmKey,
+    llm_provider: llmProvider,
+    grok_model: grokModel,
+    llm_enabled: llmEnabled,
+  }
+
+  useEffect(() => {
+    if (!settings || llmHydrated.current) return
+    setLlmProvider(settings.llm_provider || "grok")
+    setGrokModel(settings.grok_model || defaultModel(settings.llm_provider || "grok"))
+    setLlmEnabled(settings.llm_enabled)
+    llmHydrated.current = true
+  }, [settings])
 
   async function run(action: () => Promise<void>) {
     try {
@@ -250,7 +286,7 @@ export function ConnectionsPanel({
           >
             Сохранить и проверить
           </Button>
-          {message && !/grok/i.test(message) ? (
+          {message && !/grok|deepseek|llm|подключ/i.test(message) ? (
             <p className="text-sm text-rose-500">{message}</p>
           ) : null}
         </CardContent>
@@ -258,42 +294,73 @@ export function ConnectionsPanel({
 
       <Card className="border-zinc-800 bg-zinc-900/50 shadow-none lg:col-span-2">
         <CardHeader>
-          <CardTitle>LLM / Grok</CardTitle>
+          <CardTitle>LLM</CardTitle>
           <CardDescription>
-            {settings?.xai_api_key_set
-              ? `Ключ сохранён ${settings.xai_api_key_mask}, модель ${settings.grok_model}`
-              : "Ключ xAI для разбора сигналов"}
+            {settings
+              ? `${PROVIDER_LABELS[settings.llm_provider] || settings.llm_provider} · ${settings.grok_model}`
+              : "Grok или DeepSeek для разбора сигналов"}
+            {settings?.llm_api_key_set ? ` · ${settings.llm_api_key_mask}` : ""}
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3 md:grid-cols-2">
           <div className="grid gap-1.5">
-            <Label htmlFor="xai-key">XAI_API_KEY</Label>
-            <Input
-              id="xai-key"
-              type="password"
-              value={xaiKey}
-              placeholder={settings?.xai_api_key_mask || "ключ Grok"}
-              onChange={(e) => setXaiKey(e.target.value)}
-            />
+            <Label>Провайдер</Label>
+            <Select
+              value={llmProvider}
+              onValueChange={(value) => {
+                setLlmProvider(value)
+                setLlmKey("")
+                setMessage("")
+                const nextModels = modelsForProvider(models, value)
+                if (!nextModels.includes(grokModel)) {
+                  setGrokModel(nextModels[0] || defaultModel(value))
+                }
+              }}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="grok">Grok</SelectItem>
+                <SelectItem value="deepseek">DeepSeek</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
           <div className="grid gap-1.5">
             <Label>Модель</Label>
             <Select value={grokModel} onValueChange={setGrokModel}>
-              <SelectTrigger>
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {models.map((model) => (
-                  <SelectItem key={model} value={model}>
-                    {model}
-                  </SelectItem>
-                ))}
+                <SelectGroup>
+                  <SelectLabel>{PROVIDER_LABELS[llmProvider] || llmProvider}</SelectLabel>
+                  {(providerModels.length ? providerModels : [defaultModel(llmProvider)]).map((model) => (
+                    <SelectItem key={model} value={model}>
+                      {model}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
               </SelectContent>
             </Select>
           </div>
+          <div className="grid gap-1.5 md:col-span-2">
+            <Label htmlFor="llm-key">API key</Label>
+            <Input
+              id="llm-key"
+              type="password"
+              value={llmKey}
+              placeholder={
+                llmProvider === savedProvider
+                  ? settings?.llm_api_key_mask || "API key"
+                  : "API key"
+              }
+              onChange={(e) => setLlmKey(e.target.value)}
+            />
+          </div>
           <label className="flex items-center gap-2 text-sm md:col-span-2">
             <Switch checked={llmEnabled} onCheckedChange={setLlmEnabled} />
-            Разбор через Grok
+            Разбор через LLM
           </label>
           <div className="flex flex-wrap gap-2 md:col-span-2">
             <Button
@@ -303,9 +370,7 @@ export function ConnectionsPanel({
                   await api("/api/settings", {
                     method: "POST",
                     body: JSON.stringify({
-                      xai_api_key: xaiKey,
-                      grok_model: grokModel,
-                      llm_enabled: llmEnabled,
+                      ...llmPayload,
                       risk_mode: settings.risk_mode,
                       risk_usdt: settings.risk_usdt,
                       risk_percent: settings.risk_percent,
@@ -316,7 +381,7 @@ export function ConnectionsPanel({
                       breakeven_offset_percent: settings.breakeven_offset_percent,
                     }),
                   })
-                  setXaiKey("")
+                  setLlmKey("")
                 })
               }
             >
@@ -326,13 +391,11 @@ export function ConnectionsPanel({
               variant="outline"
               onClick={() =>
                 run(async () => {
-                  if (xaiKey.trim() && settings) {
+                  if (settings) {
                     await api("/api/settings", {
                       method: "POST",
                       body: JSON.stringify({
-                        xai_api_key: xaiKey,
-                        grok_model: grokModel,
-                        llm_enabled: llmEnabled,
+                        ...llmPayload,
                         risk_mode: settings.risk_mode,
                         risk_usdt: settings.risk_usdt,
                         risk_percent: settings.risk_percent,
@@ -343,7 +406,7 @@ export function ConnectionsPanel({
                         breakeven_offset_percent: settings.breakeven_offset_percent,
                       }),
                     })
-                    setXaiKey("")
+                    setLlmKey("")
                   }
                   const data = await api<{ message: string }>("/api/settings/llm/probe", {
                     method: "POST",
@@ -353,7 +416,7 @@ export function ConnectionsPanel({
                 })
               }
             >
-              Проверить Grok
+              Проверить LLM
             </Button>
           </div>
           {message ? (

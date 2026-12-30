@@ -109,20 +109,28 @@
 
     <section id="tab-settings" class="tab-panel hidden">
       <article class="bg-panel border border-line rounded-2xl p-5 space-y-4 max-w-3xl">
-        <h2 class="text-lg font-medium">Grok / риск-менеджмент</h2>
-        <label class="text-xs text-slate-400 block">XAI_API_KEY
-          <input id="xai-key" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" placeholder="оставьте пустым, чтобы не менять" />
+        <h2 class="text-lg font-medium">LLM / риск-менеджмент</h2>
+        <label class="text-xs text-slate-400 block">Провайдер
+          <select id="llm-provider" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm">
+            <option value="grok">Grok</option>
+            <option value="deepseek">DeepSeek</option>
+          </select>
+        </label>
+        <label class="text-xs text-slate-400 block">API key
+          <input id="llm-key" type="password" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm" placeholder="оставьте пустым, чтобы не менять" />
         </label>
         <label class="text-xs text-slate-400 block">Модель
           <select id="grok-model" class="mt-1 w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm">
             <option>grok-3-mini</option>
             <option>grok-2-latest</option>
             <option>grok-4.3</option>
+            <option>deepseek-flash</option>
+            <option>deepseek-v4-pro</option>
           </select>
         </label>
         <label class="flex items-center gap-2 text-sm">
           <input id="llm-enabled" type="checkbox" checked class="accent-emerald-400" />
-          Включить разбор через Grok
+          Включить разбор через LLM
         </label>
         <div class="grid md:grid-cols-2 gap-3">
           <label class="text-xs text-slate-400">Режим объёма
@@ -163,7 +171,7 @@
         </div>
         <div class="flex gap-2">
           <button id="btn-save-settings" class="px-3 py-2 rounded-lg bg-accent text-ink text-sm font-medium">Сохранить настройки</button>
-          <button id="btn-probe-llm" class="px-3 py-2 rounded-lg bg-slate-700 text-sm">Проверить Grok</button>
+          <button id="btn-probe-llm" class="px-3 py-2 rounded-lg bg-slate-700 text-sm">Проверить LLM</button>
         </div>
         <p id="settings-msg" class="text-sm text-slate-400"></p>
       </article>

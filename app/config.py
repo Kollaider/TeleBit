@@ -23,9 +23,15 @@ SESSION_STEM = "telebit"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+DEFAULT_LLM_PROVIDER = "grok"
+LLM_PROVIDERS = ("grok", "deepseek")
 DEFAULT_GROK_MODEL = "grok-3-mini"
 GROK_MODELS = ("grok-3-mini", "grok-2-latest", "grok-4.3")
 XAI_BASE_URL = "https://api.x.ai/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_MODELS = ("deepseek-flash", "deepseek-v4-pro")
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+LLM_MODELS = GROK_MODELS + DEEPSEEK_MODELS
 
 # Таймауты QR-входа как в TeleBridge.
 AUTH_TIMEOUT_SECONDS = 25.0
@@ -58,6 +64,10 @@ def env_telegram_api_hash() -> str:
 
 def env_xai_api_key() -> str:
     return os.environ.get("XAI_API_KEY", "").strip()
+
+
+def env_deepseek_api_key() -> str:
+    return os.environ.get("DEEPSEEK_API_KEY", "").strip()
 
 
 def env_bybit_api_key() -> str:

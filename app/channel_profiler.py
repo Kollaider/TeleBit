@@ -7,12 +7,11 @@ import logging
 import re
 from typing import Any
 
-from openai import AsyncOpenAI
 from pybit.unified_trading import HTTP
 
 from app.ai_parser import resolve_model
-from app.config import XAI_BASE_URL
 from app.database import db
+from app.llm import complete_json, llm_label, resolve_provider
 from app.models import ChannelProfile, DetectedSymbol, ParsedSignal
 from app.regex_parser import parse_regex
 from app.symbols import canonical_instrument
@@ -237,12 +236,15 @@ async def analyze_channel_history(
     messages: list[HistoryMessage],
     api_key: str,
     model: str,
+    provider: str = "",
 ) -> ChannelProfile:
     if not messages:
         raise ValueError("В истории нет текстовых сообщений для калибровки")
     sample = representative_sample(messages)
     local_tickers = collect_raw_tickers(messages)
-    grok = await _ask_grok_profile(sample, api_key=api_key, model=model, title=title)
+    grok = await _ask_grok_profile(
+        sample, api_key=api_key, model=model, title=title, provider=provider
+    )
     keywords = _string_list(grok.get("signal_keywords")) or ["Entry Zone", "Entry Target", "Long", "Short"]
     noise = sanitize_noise_patterns(
         _merge_patterns(_string_list(grok.get("noise_patterns")), _FALLBACK_NOISE),
@@ -392,9 +394,12 @@ async def _ask_grok_profile(
     api_key: str,
     model: str,
     title: str,
+    provider: str = "",
 ) -> dict[str, Any]:
+    resolved_provider = resolve_provider(provider, model)
+    label = llm_label(resolved_provider)
     if not (api_key or "").strip():
-        raise ValueError("Не задан ключ XAI_API_KEY для калибровки канала")
+        raise ValueError("Не задан API key для калибровки канала")
     lines = []
     for item in sample:
         preview = " ".join(item.text.split())
@@ -403,21 +408,20 @@ async def _ask_grok_profile(
         f"Channel title: {title}\n"
         "Sample messages:\n" + "\n\n".join(lines)
     )
-    client = AsyncOpenAI(api_key=api_key, base_url=XAI_BASE_URL, timeout=60.0)
-    response = await client.chat.completions.create(
-        model=resolve_model(model),
-        temperature=0,
-        response_format={"type": "json_object"},
+    raw = await complete_json(
+        api_key=api_key,
+        model=resolve_model(model, resolved_provider),
+        provider=resolved_provider,
+        timeout=60.0,
         messages=[
             {"role": "system", "content": _PROFILE_SYSTEM},
             {"role": "user", "content": user},
         ],
     )
-    raw = str(response.choices[0].message.content or "")
     start = raw.find("{")
     end = raw.rfind("}")
     if start < 0 or end < start:
-        raise ValueError("Grok не вернул JSON профиля канала")
+        raise ValueError(f"{label} не вернул JSON профиля канала")
     data = json.loads(raw[start : end + 1])
     if not isinstance(data, dict):
         raise ValueError("Профиль канала должен быть JSON-объектом")

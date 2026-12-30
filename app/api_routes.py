@@ -10,7 +10,8 @@ from app.ai_parser import probe_llm
 from app.backtester import get_run_progress, load_trade_klines, start_backtest_run
 from app.bybit_trader import bybit_trader
 from app.channel_profiler import _ensure_parser_schema, analyze_channel_history, profile_from_dict
-from app.config import GROK_MODELS
+from app.config import LLM_MODELS, LLM_PROVIDERS
+from app.llm import llm_key_setting, resolve_model, resolve_provider
 from app.version import APP_VERSION
 from app.database import db
 from app.models import (
@@ -45,7 +46,9 @@ async def api_status():
         "bybit": await bybit_trader.status(),
         "settings": await db.public_settings(),
         "stats": await _live_stats(),
-        "grok_models": list(GROK_MODELS),
+        "grok_models": list(LLM_MODELS),
+        "llm_models": list(LLM_MODELS),
+        "llm_providers": list(LLM_PROVIDERS),
         "channels": await db.list_channels(),
         "signals": await db.list_recent_signals(),
         "logs": await db.recent_logs(),
@@ -162,9 +165,22 @@ async def bybit_connect(body: BybitKeysIn):
 
 @router.post("/api/settings")
 async def save_settings(body: TradeSettingsIn):
-    if body.xai_api_key.strip():
-        await db.set_setting("xai_api_key", body.xai_api_key.strip(), secret=True)
-    await db.set_setting("grok_model", body.grok_model)
+    current = await db.public_settings()
+    provider = resolve_provider(body.llm_provider, body.grok_model)
+    if provider != str(current.get("llm_provider") or ""):
+        await db.set_setting("xai_api_key", "", secret=True)
+        await db.set_setting("deepseek_api_key", "", secret=True)
+    llm_api_key = body.llm_api_key.strip()
+    if not llm_api_key:
+        llm_api_key = (
+            body.deepseek_api_key.strip()
+            if provider == "deepseek"
+            else body.xai_api_key.strip()
+        )
+    if llm_api_key:
+        await db.set_setting(llm_key_setting(provider), llm_api_key, secret=True)
+    await db.set_setting("llm_provider", provider)
+    await db.set_setting("grok_model", resolve_model(body.grok_model, provider))
     await db.set_setting("llm_enabled", "1" if body.llm_enabled else "0")
     await db.set_setting("risk_mode", body.risk_mode)
     await db.set_setting("risk_usdt", str(body.risk_usdt))
@@ -180,10 +196,9 @@ async def save_settings(body: TradeSettingsIn):
 
 @router.post("/api/settings/llm/probe")
 async def probe_settings_llm():
-    settings = await db.public_settings()
-    api_key = await db.get_setting("xai_api_key")
+    llm = await db.active_llm()
     try:
-        message = await probe_llm(api_key, str(settings["grok_model"]))
+        message = await probe_llm(llm["api_key"], llm["model"], llm["provider"])
     except Exception as exc:
         raise HTTPException(400, str(exc)) from exc
     await hub.emit_log("INFO", message)
@@ -201,8 +216,7 @@ async def dashboard():
 
 @router.post("/api/channels/analyze-history")
 async def analyze_history(request: Request):
-    settings = await db.public_settings()
-    api_key = await db.get_setting("xai_api_key")
+    llm = await db.active_llm()
     content_type = (request.headers.get("content-type") or "").lower()
     try:
         if "multipart/form-data" in content_type:
@@ -233,8 +247,9 @@ async def analyze_history(request: Request):
             channel_id=channel_id,
             title=title,
             messages=messages,
-            api_key=api_key,
-            model=str(settings["grok_model"]),
+            api_key=llm["api_key"],
+            model=llm["model"],
+            provider=llm["provider"],
         )
     except HTTPException:
         raise

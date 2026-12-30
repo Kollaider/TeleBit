@@ -448,7 +448,7 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
         raise ValueError("Нет сохранённой истории канала для бэктеста")
 
     settings = await db.public_settings()
-    api_key = await db.get_setting("xai_api_key")
+    llm = await db.active_llm()
     instruments = await load_linear_symbols()
     parsed_signals: list[dict[str, Any]] = []
     noise_rows: list[dict[str, Any]] = []
@@ -470,8 +470,9 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
         parsed, used_llm = await parse_signal(
             text,
             llm_enabled=bool(settings["llm_enabled"]),
-            api_key=api_key,
-            model=str(settings["grok_model"]),
+            api_key=llm["api_key"],
+            model=llm["model"],
+            provider=llm["provider"],
             system_prompt=profile.custom_parsing_prompt or None,
             symbol_aliases=profile.symbol_aliases,
         )

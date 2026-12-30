@@ -58,7 +58,12 @@ export interface PublicSettings {
   telegram_api_hash_mask: string
   xai_api_key_set: boolean
   xai_api_key_mask: string
+  deepseek_api_key_set: boolean
+  deepseek_api_key_mask: string
+  llm_provider: "grok" | "deepseek" | string
   grok_model: string
+  llm_api_key_set: boolean
+  llm_api_key_mask: string
   llm_enabled: boolean
   bybit_api_key_set: boolean
   bybit_api_key_mask: string
@@ -122,6 +127,8 @@ export interface StatusResponse {
   settings: PublicSettings
   stats: DashboardStats
   grok_models: string[]
+  llm_models?: string[]
+  llm_providers?: string[]
   channels: ChannelRow[]
   signals: SignalRow[]
   logs: LogRow[]

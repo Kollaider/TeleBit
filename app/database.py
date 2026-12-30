@@ -11,18 +11,22 @@ import aiosqlite
 from app.config import (
     DB_PATH,
     DEFAULT_GROK_MODEL,
+    DEFAULT_LLM_PROVIDER,
     ensure_data_dirs,
     env_bybit_api_key,
     env_bybit_api_secret,
+    env_deepseek_api_key,
     env_telegram_api_hash,
     env_telegram_api_id,
     env_xai_api_key,
 )
+from app.llm import resolve_model, resolve_provider
 from app.crypto_store import decrypt_secret, encrypt_secret, mask_secret
 
 _SECRET_KEYS = {
     "telegram_api_hash",
     "xai_api_key",
+    "deepseek_api_key",
     "bybit_api_key",
     "bybit_api_secret",
 }
@@ -31,6 +35,8 @@ _DEFAULTS: dict[str, str] = {
     "telegram_api_id": "",
     "telegram_api_hash": "",
     "xai_api_key": "",
+    "deepseek_api_key": "",
+    "llm_provider": DEFAULT_LLM_PROVIDER,
     "grok_model": DEFAULT_GROK_MODEL,
     "llm_enabled": "1",
     "bybit_api_key": "",
@@ -202,6 +208,8 @@ class Database:
             await self.set_setting("telegram_api_hash", env_telegram_api_hash(), secret=True)
         if not await self.get_setting("xai_api_key") and env_xai_api_key():
             await self.set_setting("xai_api_key", env_xai_api_key(), secret=True)
+        if not await self.get_setting("deepseek_api_key") and env_deepseek_api_key():
+            await self.set_setting("deepseek_api_key", env_deepseek_api_key(), secret=True)
         if not await self.get_setting("bybit_api_key") and env_bybit_api_key():
             await self.set_setting("bybit_api_key", env_bybit_api_key(), secret=True)
         if not await self.get_setting("bybit_api_secret") and env_bybit_api_secret():
@@ -258,13 +266,24 @@ class Database:
 
     async def public_settings(self) -> dict[str, Any]:
         raw = await self.get_settings_map()
+        provider = resolve_provider(
+            raw.get("llm_provider", DEFAULT_LLM_PROVIDER),
+            raw.get("grok_model", DEFAULT_GROK_MODEL),
+        )
+        model = resolve_model(raw.get("grok_model", DEFAULT_GROK_MODEL), provider)
+        active_key = raw.get("deepseek_api_key" if provider == "deepseek" else "xai_api_key", "")
         return {
             "telegram_api_id": raw.get("telegram_api_id", ""),
             "telegram_api_hash_set": bool(raw.get("telegram_api_hash")),
             "telegram_api_hash_mask": mask_secret(raw.get("telegram_api_hash", "")),
             "xai_api_key_set": bool(raw.get("xai_api_key")),
             "xai_api_key_mask": mask_secret(raw.get("xai_api_key", "")),
-            "grok_model": raw.get("grok_model", DEFAULT_GROK_MODEL),
+            "deepseek_api_key_set": bool(raw.get("deepseek_api_key")),
+            "deepseek_api_key_mask": mask_secret(raw.get("deepseek_api_key", "")),
+            "llm_provider": provider,
+            "grok_model": model,
+            "llm_api_key_set": bool(active_key),
+            "llm_api_key_mask": mask_secret(active_key),
             "llm_enabled": raw.get("llm_enabled", "1") == "1",
             "bybit_api_key_set": bool(raw.get("bybit_api_key")),
             "bybit_api_key_mask": mask_secret(raw.get("bybit_api_key", "")),
@@ -281,6 +300,15 @@ class Database:
             "breakeven_trigger_percent": float(raw.get("breakeven_trigger_percent") or 1),
             "breakeven_offset_percent": float(raw.get("breakeven_offset_percent") or 0.05),
         }
+
+    async def active_llm(self) -> dict[str, str]:
+        settings = await self.public_settings()
+        provider = str(settings["llm_provider"])
+        model = str(settings["grok_model"])
+        api_key = await self.get_setting(
+            "deepseek_api_key" if provider == "deepseek" else "xai_api_key"
+        )
+        return {"provider": provider, "model": model, "api_key": api_key}
 
     async def save_channels(self, dialogs: list[dict[str, Any]], enabled_ids: set[str]) -> None:
         now = utc_now()

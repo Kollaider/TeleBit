@@ -89,9 +89,10 @@ function renderSettings(settings) {
   $("tg-api-hash").placeholder = settings.telegram_api_hash_set
     ? `сохранён ${settings.telegram_api_hash_mask}`
     : "api_hash";
-  $("xai-key").placeholder = settings.xai_api_key_set
-    ? `сохранён ${settings.xai_api_key_mask}`
-    : "XAI_API_KEY";
+  $("llm-key").placeholder = settings.llm_api_key_set
+    ? `сохранён ${settings.llm_api_key_mask}`
+    : "API key";
+  $("llm-provider").value = settings.llm_provider || "grok";
   $("grok-model").value = settings.grok_model || "grok-3-mini";
   $("llm-enabled").checked = Boolean(settings.llm_enabled);
   $("risk-mode").value = settings.risk_mode || "usdt";
@@ -292,12 +293,18 @@ function bindUi() {
     }
   };
 
+  $("llm-provider").onchange = () => {
+    $("llm-key").value = "";
+    $("llm-key").placeholder = "API key";
+  };
+
   $("btn-save-settings").onclick = async () => {
     try {
       await api("/api/settings", {
         method: "POST",
         body: JSON.stringify({
-          xai_api_key: $("xai-key").value,
+          llm_api_key: $("llm-key").value,
+          llm_provider: $("llm-provider").value,
           grok_model: $("grok-model").value,
           llm_enabled: $("llm-enabled").checked,
           risk_mode: $("risk-mode").value,
@@ -310,7 +317,7 @@ function bindUi() {
           breakeven_offset_percent: Number($("be-offset").value),
         }),
       });
-      $("xai-key").value = "";
+      $("llm-key").value = "";
       $("settings-msg").textContent = "Настройки сохранены.";
       await loadStatus();
     } catch (err) {

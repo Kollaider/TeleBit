@@ -1,4 +1,4 @@
-"""Разбор текста сигнала через Grok (xAI) и запасной regex."""
+"""Разбор текста сигнала через LLM (Grok / DeepSeek) и запасной regex."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import json
 import logging
 from typing import Any
 
-from openai import AsyncOpenAI
-
-from app.config import DEFAULT_GROK_MODEL, GROK_MODELS, XAI_BASE_URL
+from app.llm import complete_json, llm_label, resolve_model as resolve_llm_model, resolve_provider
 from app.models import Level, ParsedSignal, TakeProfit
 from app.regex_parser import parse_regex
 from app.symbols import canonical_instrument
@@ -41,11 +39,8 @@ _SYSTEM = (
 )
 
 
-def resolve_model(name: str) -> str:
-    value = (name or "").strip()
-    if value in GROK_MODELS:
-        return value
-    return DEFAULT_GROK_MODEL
+def resolve_model(name: str, provider: str = "") -> str:
+    return resolve_llm_model(name, provider)
 
 
 def _map_symbol(symbol: str, aliases: dict[str, str] | None) -> str:
@@ -67,8 +62,9 @@ async def parse_signal(
     context: str = "",
     system_prompt: str | None = None,
     symbol_aliases: dict[str, str] | None = None,
+    provider: str = "",
 ) -> tuple[ParsedSignal, bool]:
-    """Сначала regex, при необходимости Grok. Возвращает (сигнал, использован_llm)."""
+    """Сначала regex, при необходимости LLM. Возвращает (сигнал, использован_llm)."""
     regex = parse_regex(text)
     can_llm = llm_enabled and bool((api_key or "").strip())
     complete = (
@@ -93,12 +89,13 @@ async def parse_signal(
             model=model,
             context=context,
             system_prompt=system_prompt,
+            provider=provider,
         )
         parsed = overlay_regex_entry(parsed, regex)
         parsed.symbol = _map_symbol(parsed.symbol, symbol_aliases) if parsed.symbol else parsed.symbol
         return parsed, True
     except Exception as exc:
-        log.warning("Grok не разобрал сообщение: %s", exc)
+        log.warning("%s не разобрал сообщение: %s", llm_label(resolve_provider(provider, model)), exc)
         regex.symbol = _map_symbol(regex.symbol, symbol_aliases) if regex.symbol else regex.symbol
         return regex, False
 
@@ -110,18 +107,30 @@ async def parse_llm(
     model: str,
     context: str = "",
     system_prompt: str | None = None,
+    provider: str = "",
 ) -> ParsedSignal:
-    raw = await _complete(api_key, resolve_model(model), text, context, system_prompt=system_prompt)
+    resolved_provider = resolve_provider(provider, model)
+    raw = await _complete(
+        api_key,
+        resolve_model(model, resolved_provider),
+        text,
+        context,
+        system_prompt=system_prompt,
+        provider=resolved_provider,
+    )
     return _from_json(raw)
 
 
-async def probe_llm(api_key: str, model: str) -> str:
+async def probe_llm(api_key: str, model: str, provider: str = "") -> str:
+    resolved_provider = resolve_provider(provider, model)
+    resolved_model = resolve_model(model, resolved_provider)
+    label = llm_label(resolved_provider)
     if not api_key.strip():
-        raise ValueError("Не задан ключ XAI_API_KEY")
-    raw = await _complete(api_key, resolve_model(model), "ping", "")
+        raise ValueError("Не задан API key")
+    raw = await _complete(api_key, resolved_model, "ping", "", provider=resolved_provider)
     if not raw.strip():
-        raise RuntimeError("Grok вернул пустой ответ")
-    return f"Grok подключён, модель {resolve_model(model)}"
+        raise RuntimeError(f"{label} вернул пустой ответ")
+    return f"{label} подключён, модель {resolved_model}"
 
 
 def overlay_regex_entry(parsed: ParsedSignal, regex: ParsedSignal) -> ParsedSignal:
@@ -160,19 +169,18 @@ async def _complete(
     text: str,
     context: str,
     system_prompt: str | None = None,
+    provider: str = "",
 ) -> str:
-    client = AsyncOpenAI(api_key=api_key, base_url=XAI_BASE_URL, timeout=20.0)
-    response = await client.chat.completions.create(
+    return await complete_json(
+        api_key=api_key,
         model=model,
-        temperature=0,
-        response_format={"type": "json_object"},
+        provider=provider,
+        timeout=20.0,
         messages=[
             {"role": "system", "content": (system_prompt or "").strip() or _SYSTEM},
             {"role": "user", "content": _user_content(text, context)},
         ],
     )
-    content = response.choices[0].message.content or ""
-    return str(content)
 
 
 def _from_json(raw: str) -> ParsedSignal:

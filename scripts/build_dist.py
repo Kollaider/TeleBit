@@ -74,7 +74,7 @@ def write_readme(target: Path) -> None:
 Если лицензии нет, скопируйте отпечаток компьютера и передайте владельцу.
 Полученный файл лицензии вставьте на экране активации.
 
-Ключи Telegram, Bybit и Grok вводятся в интерфейсе после активации.
+Ключи Telegram, Bybit и LLM (Grok или DeepSeek) вводятся в интерфейсе после активации.
 Данные хранятся в папке data рядом с TeleBit.exe.
 """
     (target / "README.txt").write_text(text, encoding="utf-8")

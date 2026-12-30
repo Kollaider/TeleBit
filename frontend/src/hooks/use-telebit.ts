@@ -101,7 +101,7 @@ export function useTelebit() {
     setSignals(data.signals || [])
     setLogs(data.logs || [])
     setChannels(data.channels || [])
-    setModels(data.grok_models || ["grok-3-mini"])
+    setModels(data.llm_models || data.grok_models || ["grok-3-mini"])
     setError("")
   }, [])
 

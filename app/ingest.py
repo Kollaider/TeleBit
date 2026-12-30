@@ -85,12 +85,13 @@ async def ingest_message(*, text: str, source: dict[str, Any], event_kind: str =
         context = await db.message_text(str(source["channel_id"]), int(reply_id)) or ""
 
     settings = await db.public_settings()
-    api_key = await db.get_setting("xai_api_key")
+    llm = await db.active_llm()
     parsed, used_llm = await parse_signal(
         text,
         llm_enabled=bool(settings["llm_enabled"]),
-        api_key=api_key,
-        model=str(settings["grok_model"]),
+        api_key=llm["api_key"],
+        model=llm["model"],
+        provider=llm["provider"],
         context=context,
         system_prompt=profile.custom_parsing_prompt if profile else None,
         symbol_aliases=profile.symbol_aliases if profile else None,
