@@ -8,9 +8,9 @@ import uuid
 from typing import Any
 
 from app.ai_parser import parse_signal
+from app.bybit_trader import bybit_trader, margin_usdt
 from app.channel_profiler import (
     apply_symbol_aliases,
-    extract_leverage,
     listed_price_multiplier,
     load_linear_symbols,
     map_to_listed_symbol,
@@ -254,10 +254,14 @@ def simulate_trade(
         "entry_price": round(fill_price, 10),
         "exit_price": round(exit_price, 10),
         "exit_reason": exit_reason,
+        "exit_label": format_exit_label(hits=hits, exit_reason=exit_reason, status=status),
         "hits": hits,
         "leverage": leverage,
         "fees_pct": round(fees * 100.0, 6),
         "pnl_pct": round(net, 6),
+        "pnl_usdt": 0.0,
+        "pnl_account_pct": 0.0,
+        "margin_usdt": 0.0,
         "be_armed": be_armed,
         "events": events,
         "stop": stop,
@@ -274,10 +278,14 @@ def _empty_trade(reason: str) -> dict[str, Any]:
         "entry_price": None,
         "exit_price": None,
         "exit_reason": reason,
+        "exit_label": format_exit_label(hits=[], exit_reason=reason, status=reason),
         "hits": [],
         "leverage": 1,
         "fees_pct": 0.0,
         "pnl_pct": 0.0,
+        "pnl_usdt": 0.0,
+        "pnl_account_pct": 0.0,
+        "margin_usdt": 0.0,
         "be_armed": False,
         "events": [],
         "stop": None,
@@ -287,6 +295,28 @@ def _empty_trade(reason: str) -> dict[str, Any]:
 
 def _event(kind: str, ts: int | None, price: float | None, note: str) -> dict[str, Any]:
     return {"kind": kind, "ts": ts, "price": price, "note": note}
+
+
+def format_exit_label(*, hits: list[str], exit_reason: str, status: str = "") -> str:
+    if status == "skipped" or exit_reason in {"skipped", "duplicate_symbol"}:
+        return "Пропуск: тикер уже в сделке"
+    if status == "expired" or exit_reason == "expired":
+        return "Зона не достигнута"
+    if status in {"no_klines", "bad_entry"} or exit_reason in {"no_klines", "bad_entry"}:
+        return "Нет данных"
+    tps = [str(hit) for hit in hits if str(hit).startswith("TP")]
+    highest = tps[-1] if tps else ""
+    if exit_reason == "timeout":
+        return f"{highest} → таймаут" if highest else "Таймаут"
+    if exit_reason == "sl":
+        if highest and "BE" in hits:
+            return f"{highest} → SL в БУ"
+        if highest:
+            return f"{highest} → SL"
+        return "SL"
+    if exit_reason == "tp":
+        return highest or "TP"
+    return highest or exit_reason or status or "—"
 
 
 def classify_channel_update(text: str) -> str:
@@ -364,33 +394,138 @@ def _be_stop(side: str, entry: float, offset_percent: float) -> float:
     return entry + offset if side == "BUY" else entry - offset
 
 
-def summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
+def strategy_snapshot(settings: dict[str, Any], start_balance: float) -> dict[str, Any]:
+    return {
+        "risk_mode": str(settings.get("risk_mode") or "percent"),
+        "risk_usdt": float(settings.get("risk_usdt") or 10),
+        "risk_percent": float(settings.get("risk_percent") or 1),
+        "leverage": int(settings.get("leverage") or 10),
+        "breakeven_enabled": bool(settings.get("breakeven_enabled")),
+        "breakeven_trigger": str(settings.get("breakeven_trigger") or "tp1"),
+        "breakeven_trigger_percent": float(settings.get("breakeven_trigger_percent") or 1),
+        "breakeven_offset_percent": float(settings.get("breakeven_offset_percent") or 0.05),
+        "one_trade_per_symbol": bool(settings.get("one_trade_per_symbol", True)),
+        "start_balance_usdt": round(float(start_balance), 8),
+    }
+
+
+def trade_margin_usdt(settings: dict[str, Any], equity: float) -> float:
+    sized = dict(settings)
+    sized["bybit_balance_usdt"] = equity
+    margin = margin_usdt(sized)
+    if equity > 0:
+        return max(0.0, min(margin, equity))
+    return max(0.0, margin)
+
+
+def trade_pnl_usdt(margin: float, pnl_pct: float) -> float:
+    return float(margin) * float(pnl_pct) / 100.0
+
+
+def apply_risk_to_trades(
+    trades: list[dict[str, Any]],
+    settings: dict[str, Any],
+    start_balance: float,
+) -> float:
+    equity = float(start_balance)
+    reserved = 0.0
+    pending: list[dict[str, Any]] = []
+
+    def realize_until(ts: int) -> None:
+        nonlocal equity, reserved
+        still: list[dict[str, Any]] = []
+        pending.sort(key=lambda item: int(item.get("exit_ts") or item.get("entry_ts") or 0))
+        for item in pending:
+            exit_ts = int(item.get("exit_ts") or item.get("entry_ts") or 0)
+            if exit_ts <= ts and item.get("status") in {"closed_win", "closed_loss"}:
+                equity += float(item.get("pnl_usdt") or 0)
+                reserved = max(0.0, reserved - float(item.get("margin_usdt") or 0))
+            else:
+                still.append(item)
+        pending[:] = still
+
+    ordered = sorted(
+        trades,
+        key=lambda item: (
+            int(item.get("entry_ts") or item.get("signal_ts") or 0),
+            int(item.get("msg_id") or 0),
+        ),
+    )
+    for item in ordered:
+        entry_ts = int(item.get("entry_ts") or item.get("signal_ts") or 0)
+        realize_until(entry_ts)
+        if item.get("status") not in {"closed_win", "closed_loss"}:
+            item["margin_usdt"] = 0.0
+            item["pnl_usdt"] = 0.0
+            item["pnl_account_pct"] = 0.0
+            continue
+        wanted = trade_margin_usdt(settings, equity if equity > 0 else start_balance)
+        if equity > 0:
+            margin = min(wanted, max(0.0, equity - reserved))
+        else:
+            margin = wanted
+        pnl = trade_pnl_usdt(margin, float(item.get("pnl_pct") or 0))
+        item["margin_usdt"] = round(margin, 8)
+        item["pnl_usdt"] = round(pnl, 8)
+        item["pnl_account_pct"] = round((pnl / equity) * 100.0, 6) if equity else 0.0
+        reserved += margin
+        pending.append(item)
+    realize_until(10**18)
+    return equity
+
+
+def summarize_trades(trades: list[dict[str, Any]], start_balance: float = 0.0) -> dict[str, Any]:
     closed = [item for item in trades if item.get("status") in {"closed_win", "closed_loss"}]
-    wins = [item for item in closed if float(item.get("pnl_pct") or 0) > 0]
-    equity = 0.0
-    peak = 0.0
-    max_dd = 0.0
+    closed.sort(key=lambda item: int(item.get("exit_ts") or item.get("signal_ts") or 0))
+    wins = [item for item in closed if float(item.get("pnl_usdt") or item.get("pnl_pct") or 0) > 0]
+    start = float(start_balance)
+    equity_usdt = start
+    peak_usdt = start
+    max_dd_usdt = 0.0
+    equity_pct_legacy = 0.0
+    peak_pct_legacy = 0.0
+    max_dd_pct_legacy = 0.0
     curve = []
     for item in closed:
-        equity += float(item.get("pnl_pct") or 0)
-        peak = max(peak, equity)
-        max_dd = min(max_dd, equity - peak)
+        pnl_pct = float(item.get("pnl_pct") or 0)
+        pnl_usdt = float(item.get("pnl_usdt") or 0)
+        equity_usdt += pnl_usdt
+        peak_usdt = max(peak_usdt, equity_usdt)
+        max_dd_usdt = max(max_dd_usdt, peak_usdt - equity_usdt)
+        equity_pct_legacy += pnl_pct
+        peak_pct_legacy = max(peak_pct_legacy, equity_pct_legacy)
+        max_dd_pct_legacy = min(max_dd_pct_legacy, equity_pct_legacy - peak_pct_legacy)
+        account_pct = ((equity_usdt - start) / start * 100.0) if start > 0 else equity_pct_legacy
         curve.append(
             {
                 "ts": item.get("exit_ts") or item.get("signal_ts"),
-                "equity": round(equity, 6),
-                "pnl_pct": item.get("pnl_pct"),
+                "equity": round(account_pct, 6),
+                "equity_usdt": round(equity_usdt, 6),
+                "pnl_pct": item.get("pnl_account_pct") if start > 0 else item.get("pnl_pct"),
+                "pnl_usdt": item.get("pnl_usdt"),
                 "symbol": item.get("symbol"),
             }
         )
     winrate = round((len(wins) / len(closed)) * 100.0, 2) if closed else 0.0
+    net_pnl_usdt = round(sum(float(item.get("pnl_usdt") or 0) for item in closed), 4)
+    if start > 0:
+        net_pnl_pct = round((net_pnl_usdt / start) * 100.0, 4)
+        max_drawdown_pct = round((max_dd_usdt / peak_usdt) * 100.0, 4) if peak_usdt > 0 else 0.0
+    else:
+        net_pnl_pct = round(sum(float(item.get("pnl_pct") or 0) for item in closed), 4)
+        max_drawdown_pct = round(abs(max_dd_pct_legacy), 4)
     return {
         "trades_total": len(trades),
         "trades_closed": len(closed),
         "trades_expired": sum(1 for item in trades if item.get("status") == "expired"),
+        "trades_skipped": sum(1 for item in trades if item.get("status") == "skipped"),
         "winrate": winrate,
-        "net_pnl_pct": round(sum(float(item.get("pnl_pct") or 0) for item in closed), 4),
-        "max_drawdown_pct": round(abs(max_dd), 4),
+        "net_pnl_pct": net_pnl_pct,
+        "net_pnl_usdt": net_pnl_usdt,
+        "max_drawdown_pct": max_drawdown_pct,
+        "max_drawdown_usdt": round(max_dd_usdt, 4),
+        "start_balance_usdt": round(start, 4),
+        "end_balance_usdt": round(start + net_pnl_usdt, 4) if start > 0 else round(net_pnl_usdt, 4),
         "equity_curve": curve,
     }
 
@@ -448,6 +583,15 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
         raise ValueError("Нет сохранённой истории канала для бэктеста")
 
     settings = await db.public_settings()
+    if settings.get("bybit_connected"):
+        try:
+            await bybit_trader.assets()
+            settings = await db.public_settings()
+        except Exception as exc:
+            log.warning("Бэктест: не удалось обновить баланс Bybit: %s", exc)
+    start_balance = float(settings.get("bybit_balance_usdt") or 0)
+    strategy = strategy_snapshot(settings, start_balance)
+    leverage = int(strategy["leverage"] or 1)
     llm = await db.active_llm()
     instruments = await load_linear_symbols()
     parsed_signals: list[dict[str, Any]] = []
@@ -518,7 +662,7 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
                 "text": text,
                 "parsed": parsed,
                 "parser": "llm" if used_llm else parsed.parser,
-                "leverage": extract_leverage(text) or profile.default_leverage or int(settings["leverage"]),
+                "leverage": leverage,
             }
         )
         if run_id and index % 25 == 0:
@@ -569,10 +713,41 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
 
     trades: list[dict[str, Any]] = []
     zone_fill = str(params.get("zone_fill") or "mid")
+    busy_until: dict[str, int] = {}
+    one_trade_per_symbol = bool(strategy["one_trade_per_symbol"])
     for idx, item in enumerate(parsed_signals, start=1):
         parsed = item["parsed"]
         start = int(item["date_unixtime"])
         end = start + ttl * 60 + hold_hours * 3600
+        if one_trade_per_symbol:
+            until = busy_until.get(parsed.symbol)
+            if until is not None and start < until:
+                skipped = {
+                    **_empty_trade("skipped"),
+                    "exit_reason": "duplicate_symbol",
+                    "exit_label": format_exit_label(
+                        hits=[],
+                        exit_reason="duplicate_symbol",
+                        status="skipped",
+                    ),
+                    "events": [_event("skipped", start, None, "Повторная сделка по инструменту пропущена")],
+                }
+                trades.append(
+                    {
+                        "msg_id": item["msg_id"],
+                        "signal_ts": start,
+                        "symbol": parsed.symbol,
+                        "side": parsed.side,
+                        "parser": item["parser"],
+                        "text": item["text"],
+                        "entry_from": parsed.entry_from,
+                        "entry_to": parsed.entry_to,
+                        "channel_updates": [],
+                        "compare": "unknown",
+                        **skipped,
+                    }
+                )
+                continue
         candles = await market_data.load_klines(parsed.symbol, start, end)
         entry_mode = "zone" if parsed.entry_from is not None and parsed.entry_to is not None and not parsed.open_at_market else "market"
         sim = simulate_trade(
@@ -587,7 +762,7 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             take_profits=[tp.level.value for tp in parsed.take_profits if tp.level.kind == "price"],
             zone_ttl_minutes=ttl,
             zone_fill=zone_fill,
-            leverage=int(item["leverage"] or 1),
+            leverage=leverage,
             breakeven_enabled=bool(settings["breakeven_enabled"]),
             breakeven_trigger=str(settings["breakeven_trigger"]),
             breakeven_trigger_percent=float(settings["breakeven_trigger_percent"]),
@@ -616,13 +791,16 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
                 **sim,
             }
         )
+        if one_trade_per_symbol:
+            busy_until[parsed.symbol] = int(sim.get("exit_ts") or end)
         if run_id and idx % 10 == 0:
             await hub.broadcast(
                 "backtest_progress",
                 {"run_id": run_id, "stage": "simulate", "pct": min(98, 75 + int(idx / max(1, len(parsed_signals)) * 23))},
             )
 
-    stats = summarize_trades(trades)
+    apply_risk_to_trades(trades, settings, start_balance)
+    stats = summarize_trades(trades, start_balance)
     return {
         "channel_id": channel_id,
         "title": profile.title,
@@ -638,5 +816,6 @@ async def run_backtest(params: dict[str, Any], *, run_id: str = "") -> dict[str,
             "history_limit": history_limit,
             "history_days": history_days,
             "hold_hours": hold_hours,
+            **strategy,
         },
     }

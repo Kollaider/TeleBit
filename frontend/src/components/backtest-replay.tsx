@@ -87,6 +87,9 @@ export function BacktestReplay({
           <span
             className={`font-mono tabular-nums ${trade.pnl_pct >= 0 ? "text-emerald-500" : "text-rose-500"}`}
           >
+            {trade.pnl_usdt != null
+              ? `${trade.pnl_usdt >= 0 ? "+" : ""}${trade.pnl_usdt.toFixed(2)} USDT · `
+              : ""}
             {trade.pnl_pct >= 0 ? "+" : ""}
             {trade.pnl_pct.toFixed(2)}%
           </span>

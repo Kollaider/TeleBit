@@ -5,6 +5,7 @@ import { ChevronDownIcon, FileJsonIcon, PlayIcon, UploadIcon } from "lucide-reac
 import { BacktestReplay } from "@/components/backtest-replay"
 import { api } from "@/lib/api"
 import { zeroSplitOffset } from "@/lib/chart-zero"
+import { formatTradeReason } from "@/lib/trade-reason"
 import type {
   BacktestProgress,
   BacktestResult,
@@ -12,6 +13,7 @@ import type {
   ChannelProfile,
   ChannelRow,
   KlinesProgress,
+  PublicSettings,
   TelegramSnapshot,
 } from "@/lib/types"
 import { Badge } from "@/components/ui/badge"
@@ -83,14 +85,39 @@ function statusLabel(status: string): string {
   return "Нет на Bybit"
 }
 
+function formatUsd(value: number | undefined): string {
+  if (value == null || Number.isNaN(value)) return "—"
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)} USDT`
+}
+
+function formatPct(value: number | undefined): string {
+  if (value == null || Number.isNaN(value)) return "—"
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`
+}
+
+function strategySummary(settings: PublicSettings | null, result: BacktestResult | null): string {
+  const riskMode = result?.params?.risk_mode || settings?.risk_mode || "percent"
+  const riskPercent = result?.params?.risk_percent ?? settings?.risk_percent ?? 1
+  const riskUsdt = result?.params?.risk_usdt ?? settings?.risk_usdt ?? 10
+  const leverage = result?.params?.leverage ?? settings?.leverage ?? 10
+  const balance = result?.start_balance_usdt ?? result?.params?.start_balance_usdt
+  const risk =
+    riskMode === "usdt" ? `${riskUsdt} USDT` : `${riskPercent}% депозита`
+  const deposit =
+    balance != null ? ` · депозит ${Number(balance).toFixed(2)} USDT` : ""
+  return `Риск ${risk} · плечо ${leverage}${deposit}`
+}
+
 export function CalibrationBacktestPanel({
   telegram,
   channels,
+  settings,
   klinesProgress,
   backtestProgress,
 }: {
   telegram: TelegramSnapshot | null
   channels: ChannelRow[]
+  settings: PublicSettings | null
   klinesProgress: KlinesProgress | null
   backtestProgress: BacktestProgress | null
 }) {
@@ -472,7 +499,8 @@ export function CalibrationBacktestPanel({
         <CardHeader>
           <CardTitle>Бэктест M1</CardTitle>
           <CardDescription>
-            Докачка минутных свечей Bybit и прогон сигналов по локальной базе.
+            Докачка минутных свечей Bybit и прогон сигналов по локальной базе.{" "}
+            {strategySummary(settings, result)}
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
@@ -545,12 +573,31 @@ export function CalibrationBacktestPanel({
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <StatCard label="Winrate" value={`${result.winrate.toFixed(1)}%`} />
             <StatCard
-              label="Net PnL %"
-              value={`${result.net_pnl_pct >= 0 ? "+" : ""}${result.net_pnl_pct.toFixed(2)}%`}
+              label="Net PnL"
+              value={
+                result.net_pnl_usdt != null
+                  ? `${formatUsd(result.net_pnl_usdt)} · ${formatPct(result.net_pnl_pct)}`
+                  : formatPct(result.net_pnl_pct)
+              }
               tone={result.net_pnl_pct >= 0 ? "up" : "down"}
             />
-            <StatCard label="Max Drawdown" value={`${result.max_drawdown_pct.toFixed(2)}%`} tone="down" />
-            <StatCard label="Сделок" value={String(result.trades_closed)} />
+            <StatCard
+              label="Max Drawdown"
+              value={
+                result.max_drawdown_usdt != null
+                  ? `${result.max_drawdown_usdt.toFixed(2)} USDT · ${result.max_drawdown_pct.toFixed(2)}%`
+                  : `${result.max_drawdown_pct.toFixed(2)}%`
+              }
+              tone="down"
+            />
+            <StatCard
+              label="Сделок"
+              value={
+                result.trades_skipped
+                  ? `${result.trades_closed} · пропущено ${result.trades_skipped}`
+                  : String(result.trades_closed)
+              }
+            />
           </div>
 
           {runId ? (
@@ -564,7 +611,9 @@ export function CalibrationBacktestPanel({
           <Card className="border-zinc-800 bg-zinc-900/50 shadow-none">
             <CardHeader>
               <CardTitle>Кривая доходности</CardTitle>
-              <CardDescription>Накопленный Net PnL %, после комиссий и плеча</CardDescription>
+              <CardDescription>
+                Накопленный PnL депозита в % после комиссий, плеча и риска из настроек стратегии
+              </CardDescription>
             </CardHeader>
             <CardContent>
               <ChartContainer config={chartConfig} className="aspect-auto h-[240px] w-full">
@@ -623,6 +672,7 @@ export function CalibrationBacktestPanel({
                     <TableHead>Вход</TableHead>
                     <TableHead>Выход</TableHead>
                     <TableHead>Причина</TableHead>
+                    <TableHead>PnL USDT</TableHead>
                     <TableHead>PnL %</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -648,14 +698,20 @@ export function CalibrationBacktestPanel({
                       <TableCell className="font-mono tabular-nums">
                         {trade.exit_price ?? "—"}
                       </TableCell>
-                      <TableCell>{trade.exit_reason}</TableCell>
+                      <TableCell>{formatTradeReason(trade)}</TableCell>
+                      <TableCell
+                        className={`font-mono tabular-nums ${
+                          (trade.pnl_usdt ?? trade.pnl_pct) >= 0 ? "text-emerald-500" : "text-rose-500"
+                        }`}
+                      >
+                        {trade.pnl_usdt != null ? formatUsd(trade.pnl_usdt) : "—"}
+                      </TableCell>
                       <TableCell
                         className={`font-mono tabular-nums ${
                           trade.pnl_pct >= 0 ? "text-emerald-500" : "text-rose-500"
                         }`}
                       >
-                        {trade.pnl_pct >= 0 ? "+" : ""}
-                        {trade.pnl_pct.toFixed(2)}
+                        {formatPct(trade.pnl_pct)}
                       </TableCell>
                     </TableRow>
                   ))}

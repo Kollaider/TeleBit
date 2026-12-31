@@ -8,7 +8,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.backtester import compare_channel_result, simulate_trade, summarize_trades
+from app.backtester import (
+    apply_risk_to_trades,
+    compare_channel_result,
+    format_exit_label,
+    simulate_trade,
+    summarize_trades,
+    trade_margin_usdt,
+    trade_pnl_usdt,
+)
 from app.channel_profiler import (
     listed_price_multiplier,
     match_noise_pattern,
@@ -199,6 +207,7 @@ class BacktestSimTests(unittest.TestCase):
             hold_hours=24,
         )
         self.assertEqual(result["exit_reason"], "tp")
+        self.assertEqual(result["exit_label"], "TP1")
         self.assertGreater(result["pnl_pct"], 0)
         self.assertAlmostEqual(result["entry_price"], 100)
 
@@ -234,6 +243,7 @@ class BacktestSimTests(unittest.TestCase):
         self.assertEqual(result["entry_mode"], "zone")
         self.assertAlmostEqual(result["entry_price"], 105)
         self.assertEqual(result["exit_reason"], "sl")
+        self.assertEqual(result["exit_label"], "SL")
         self.assertLess(result["pnl_pct"], 0)
 
     def test_zone_mid_waits_until_price_traded(self) -> None:
@@ -296,6 +306,7 @@ class BacktestSimTests(unittest.TestCase):
             hold_hours=24,
         )
         self.assertEqual(result["exit_reason"], "sl")
+        self.assertEqual(result["exit_label"], "SL")
 
     def test_breakeven_after_tp1(self) -> None:
         start = 1_700_000_000
@@ -329,6 +340,11 @@ class BacktestSimTests(unittest.TestCase):
         self.assertIn("TP1", result["hits"])
         self.assertIn("BE", result["hits"])
         self.assertIn("SL", result["hits"])
+        self.assertEqual(result["exit_label"], "TP1 → SL в БУ")
+        self.assertEqual(
+            format_exit_label(hits=["TP1", "TP2"], exit_reason="tp", status="closed_win"),
+            "TP2",
+        )
         kinds = [item["kind"] for item in result["events"]]
         self.assertEqual(kinds[:2], ["signal", "fill"])
         self.assertIn("tp1", kinds)
@@ -340,13 +356,57 @@ class BacktestSimTests(unittest.TestCase):
     def test_summarize(self) -> None:
         stats = summarize_trades(
             [
-                {"status": "closed_win", "pnl_pct": 2.0, "exit_ts": 1, "symbol": "BTCUSDT"},
-                {"status": "closed_loss", "pnl_pct": -1.0, "exit_ts": 2, "symbol": "ETHUSDT"},
-            ]
+                {
+                    "status": "closed_win",
+                    "pnl_pct": 2.0,
+                    "pnl_usdt": 20.0,
+                    "pnl_account_pct": 2.0,
+                    "exit_ts": 1,
+                    "symbol": "BTCUSDT",
+                },
+                {
+                    "status": "closed_loss",
+                    "pnl_pct": -1.0,
+                    "pnl_usdt": -10.0,
+                    "pnl_account_pct": -0.98,
+                    "exit_ts": 2,
+                    "symbol": "ETHUSDT",
+                },
+            ],
+            start_balance=1000.0,
         )
         self.assertEqual(stats["winrate"], 50.0)
+        self.assertEqual(stats["net_pnl_usdt"], 10.0)
         self.assertEqual(stats["net_pnl_pct"], 1.0)
-        self.assertGreaterEqual(stats["max_drawdown_pct"], 1.0)
+        self.assertGreaterEqual(stats["max_drawdown_usdt"], 10.0)
+
+    def test_risk_percent_sizes_margin_and_dollars(self) -> None:
+        settings = {
+            "risk_mode": "percent",
+            "risk_percent": 1,
+            "risk_usdt": 10,
+            "bybit_balance_usdt": 1000,
+        }
+        self.assertEqual(trade_margin_usdt(settings, 1000), 10.0)
+        self.assertEqual(trade_pnl_usdt(10.0, 12.0), 1.2)
+        trades = [
+            {
+                "status": "closed_win",
+                "pnl_pct": 10.0,
+                "entry_ts": 1,
+                "exit_ts": 2,
+                "signal_ts": 1,
+                "msg_id": 1,
+            }
+        ]
+        end = apply_risk_to_trades(trades, settings, 1000.0)
+        self.assertEqual(trades[0]["margin_usdt"], 10.0)
+        self.assertEqual(trades[0]["pnl_usdt"], 1.0)
+        self.assertEqual(end, 1001.0)
+
+    def test_risk_usdt_mode_uses_fixed_margin(self) -> None:
+        settings = {"risk_mode": "usdt", "risk_usdt": 25, "risk_percent": 1}
+        self.assertEqual(trade_margin_usdt(settings, 1000), 25.0)
 
     def test_channel_compare_mismatch(self) -> None:
         verdict = compare_channel_result(

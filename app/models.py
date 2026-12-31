@@ -97,6 +97,7 @@ class TradeSettingsIn(BaseModel):
     breakeven_trigger: Literal["tp1", "percent"] = "tp1"
     breakeven_trigger_percent: float = 1.0
     breakeven_offset_percent: float = 0.05
+    one_trade_per_symbol: bool = True
 
     @field_validator("leverage")
     @classmethod

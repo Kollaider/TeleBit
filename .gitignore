@@ -31,10 +31,10 @@ frontend/dist/
 frontend/dist-ssr/
 *.local
 
-# Packaged distribution
-dist/
-build/
-ui/
+# Packaged distribution. Slash keeps the rule at repo root so frontend/src/components/ui stays visible to Tailwind.
+/dist/
+/build/
+/ui/
 
 # OS / editor
 .DS_Store

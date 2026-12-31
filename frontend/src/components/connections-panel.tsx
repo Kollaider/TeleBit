@@ -379,6 +379,7 @@ export function ConnectionsPanel({
                       breakeven_trigger: settings.breakeven_trigger,
                       breakeven_trigger_percent: settings.breakeven_trigger_percent,
                       breakeven_offset_percent: settings.breakeven_offset_percent,
+                      one_trade_per_symbol: settings.one_trade_per_symbol,
                     }),
                   })
                   setLlmKey("")
@@ -404,6 +405,7 @@ export function ConnectionsPanel({
                         breakeven_trigger: settings.breakeven_trigger,
                         breakeven_trigger_percent: settings.breakeven_trigger_percent,
                         breakeven_offset_percent: settings.breakeven_offset_percent,
+                        one_trade_per_symbol: settings.one_trade_per_symbol,
                       }),
                     })
                     setLlmKey("")

@@ -45,8 +45,12 @@ function notifyTradeEvent(kind: string, payload: unknown) {
   const side = data.side === "SELL" || data.side === "Sell" ? "SHORT" : "LONG"
   if (kind === "trade") {
     const failed = data.status === "error"
-    const text = `${data.symbol} ${side}: ${data.status || data.action || "сделка"}`
+    const skipped = data.status === "skipped"
+    const text = skipped
+      ? `${data.symbol} ${side}: повторная сделка пропущена`
+      : `${data.symbol} ${side}: ${data.status || data.action || "сделка"}`
     if (failed) toast.error(text, { duration: TOAST_MS })
+    else if (skipped) toast.warning(text, { duration: TOAST_MS })
     else toast.success(text, { duration: TOAST_MS })
     return
   }

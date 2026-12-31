@@ -1,6 +1,7 @@
 import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, XAxis, YAxis } from "recharts"
 
 import type { BacktestTrade } from "@/lib/types"
+import { formatTradeReason } from "@/lib/trade-reason"
 import {
   ChartContainer,
   ChartTooltip,
@@ -31,7 +32,8 @@ export function TradePnlChart({
     symbol: trade.symbol,
     side: trade.side === "BUY" ? "Long" : "Short",
     pnl: Number(trade.pnl_pct || 0),
-    reason: trade.exit_reason || trade.status,
+    pnlUsdt: trade.pnl_usdt,
+    reason: formatTradeReason(trade),
   }))
 
   return (
@@ -68,12 +70,20 @@ export function TradePnlChart({
                 if (!row) return ""
                 return `${row.symbol} · ${row.side} · ${row.reason}`
               }}
-              formatter={(value) => (
-                <span className="font-mono tabular-nums">
-                  {Number(value) >= 0 ? "+" : ""}
-                  {Number(value).toFixed(2)}%
-                </span>
-              )}
+              formatter={(value, _name, item) => {
+                const row = item?.payload as (typeof data)[number] | undefined
+                const usd =
+                  row?.pnlUsdt != null
+                    ? `${row.pnlUsdt >= 0 ? "+" : ""}${row.pnlUsdt.toFixed(2)} USDT · `
+                    : ""
+                return (
+                  <span className="font-mono tabular-nums">
+                    {usd}
+                    {Number(value) >= 0 ? "+" : ""}
+                    {Number(value).toFixed(2)}%
+                  </span>
+                )
+              }}
             />
           }
         />

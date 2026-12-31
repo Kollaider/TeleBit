@@ -190,6 +190,7 @@ async def save_settings(body: TradeSettingsIn):
     await db.set_setting("breakeven_trigger", body.breakeven_trigger)
     await db.set_setting("breakeven_trigger_percent", str(body.breakeven_trigger_percent))
     await db.set_setting("breakeven_offset_percent", str(body.breakeven_offset_percent))
+    await db.set_setting("one_trade_per_symbol", "1" if body.one_trade_per_symbol else "0")
     await hub.emit_log("INFO", "Торговые настройки сохранены.")
     return await db.public_settings()
 

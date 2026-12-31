@@ -53,6 +53,7 @@ _DEFAULTS: dict[str, str] = {
     "breakeven_trigger": "tp1",
     "breakeven_trigger_percent": "1",
     "breakeven_offset_percent": "0.05",
+    "one_trade_per_symbol": "1",
     "active_profile_channel_id": "",
 }
 
@@ -299,6 +300,7 @@ class Database:
             "breakeven_trigger": raw.get("breakeven_trigger", "tp1"),
             "breakeven_trigger_percent": float(raw.get("breakeven_trigger_percent") or 1),
             "breakeven_offset_percent": float(raw.get("breakeven_offset_percent") or 0.05),
+            "one_trade_per_symbol": raw.get("one_trade_per_symbol", "1") == "1",
         }
 
     async def active_llm(self) -> dict[str, str]:

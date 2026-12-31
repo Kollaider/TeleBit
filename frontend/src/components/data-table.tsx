@@ -44,6 +44,8 @@ const STATUS_LABELS: Record<string, string> = {
   executed: "Исполнен",
   error: "Ошибка",
   breakeven: "Безубыток",
+  skipped: "Пропущен",
+  pending: "Лимит",
 }
 
 const features = tableFeatures({

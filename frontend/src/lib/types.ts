@@ -79,6 +79,7 @@ export interface PublicSettings {
   breakeven_trigger: "tp1" | "percent" | string
   breakeven_trigger_percent: number
   breakeven_offset_percent: number
+  one_trade_per_symbol: boolean
 }
 
 export interface DashboardStats {
@@ -195,7 +196,11 @@ export interface BacktestTrade {
   entry_ts?: number | null
   exit_ts?: number | null
   exit_reason: string
+  exit_label?: string
   pnl_pct: number
+  pnl_usdt?: number
+  pnl_account_pct?: number
+  margin_usdt?: number
   status: string
   text?: string
   stop?: number | null
@@ -230,8 +235,29 @@ export interface BacktestResult {
   trades_expired: number
   winrate: number
   net_pnl_pct: number
+  net_pnl_usdt?: number
   max_drawdown_pct: number
-  equity_curve: { ts: number; equity: number; pnl_pct: number; symbol: string }[]
+  max_drawdown_usdt?: number
+  start_balance_usdt?: number
+  end_balance_usdt?: number
+  trades_skipped?: number
+  equity_curve: {
+    ts: number
+    equity: number
+    equity_usdt?: number
+    pnl_pct: number
+    pnl_usdt?: number
+    symbol: string
+  }[]
+  params?: {
+    risk_mode?: string
+    risk_usdt?: number
+    risk_percent?: number
+    leverage?: number
+    start_balance_usdt?: number
+    one_trade_per_symbol?: boolean
+    breakeven_enabled?: boolean
+  }
 }
 
 export interface KlinesProgress {

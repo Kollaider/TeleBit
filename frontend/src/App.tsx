@@ -102,6 +102,7 @@ function TerminalApp({
                 <CalibrationBacktestPanel
                   telegram={state.telegram}
                   channels={state.channels}
+                  settings={state.settings}
                   klinesProgress={state.klinesProgress}
                   backtestProgress={state.backtestProgress}
                 />

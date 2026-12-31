@@ -83,8 +83,11 @@ function renderBybit(bybit) {
   if (bybit) $("bybit-demo").checked = bybit.demo !== false;
 }
 
+let oneTradePerSymbol = true;
+
 function renderSettings(settings) {
   if (!settings) return;
+  oneTradePerSymbol = settings.one_trade_per_symbol !== false;
   $("tg-api-id").value = settings.telegram_api_id || "";
   $("tg-api-hash").placeholder = settings.telegram_api_hash_set
     ? `сохранён ${settings.telegram_api_hash_mask}`
@@ -315,6 +318,7 @@ function bindUi() {
           breakeven_trigger: $("be-trigger").value,
           breakeven_trigger_percent: Number($("be-trigger-pct").value),
           breakeven_offset_percent: Number($("be-offset").value),
+          one_trade_per_symbol: oneTradePerSymbol,
         }),
       });
       $("llm-key").value = "";

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { api } from "@/lib/api"
 import type { PublicSettings } from "@/lib/types"
@@ -21,6 +21,56 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
+type StrategyForm = {
+  llm_api_key: string
+  llm_provider: string
+  grok_model: string
+  llm_enabled: boolean
+  risk_mode: string
+  risk_usdt: number
+  risk_percent: number
+  leverage: number
+  breakeven_enabled: boolean
+  breakeven_trigger: string
+  breakeven_trigger_percent: number
+  breakeven_offset_percent: number
+  one_trade_per_symbol: boolean
+}
+
+const EMPTY_FORM: StrategyForm = {
+  llm_api_key: "",
+  llm_provider: "grok",
+  grok_model: "grok-3-mini",
+  llm_enabled: true,
+  risk_mode: "percent",
+  risk_usdt: 10,
+  risk_percent: 1,
+  leverage: 10,
+  breakeven_enabled: true,
+  breakeven_trigger: "tp1",
+  breakeven_trigger_percent: 1,
+  breakeven_offset_percent: 0.05,
+  one_trade_per_symbol: true,
+}
+
+function formFromSettings(settings: PublicSettings): StrategyForm {
+  return {
+    llm_api_key: "",
+    llm_provider: settings.llm_provider || "grok",
+    grok_model: settings.grok_model,
+    llm_enabled: settings.llm_enabled,
+    risk_mode: settings.risk_mode,
+    risk_usdt: settings.risk_usdt,
+    risk_percent: settings.risk_percent,
+    leverage: settings.leverage,
+    breakeven_enabled: settings.breakeven_enabled,
+    breakeven_trigger: settings.breakeven_trigger,
+    breakeven_trigger_percent: settings.breakeven_trigger_percent,
+    breakeven_offset_percent: settings.breakeven_offset_percent,
+    one_trade_per_symbol: settings.one_trade_per_symbol ?? true,
+  }
+}
+
 export function StrategyPanel({
   settings,
   onRefresh,
@@ -28,39 +78,19 @@ export function StrategyPanel({
   settings: PublicSettings | null
   onRefresh: () => Promise<void>
 }) {
-  const [form, setForm] = useState({
-    llm_api_key: "",
-    llm_provider: "grok",
-    grok_model: "grok-3-mini",
-    llm_enabled: true,
-    risk_mode: "percent",
-    risk_usdt: 10,
-    risk_percent: 1,
-    leverage: 10,
-    breakeven_enabled: true,
-    breakeven_trigger: "tp1",
-    breakeven_trigger_percent: 1,
-    breakeven_offset_percent: 0.05,
-  })
+  const [form, setForm] = useState<StrategyForm>(EMPTY_FORM)
   const [message, setMessage] = useState("")
+  const dirty = useRef(false)
 
   useEffect(() => {
-    if (!settings) return
-    setForm((prev) => ({
-      ...prev,
-      llm_provider: settings.llm_provider || "grok",
-      grok_model: settings.grok_model,
-      llm_enabled: settings.llm_enabled,
-      risk_mode: settings.risk_mode,
-      risk_usdt: settings.risk_usdt,
-      risk_percent: settings.risk_percent,
-      leverage: settings.leverage,
-      breakeven_enabled: settings.breakeven_enabled,
-      breakeven_trigger: settings.breakeven_trigger,
-      breakeven_trigger_percent: settings.breakeven_trigger_percent,
-      breakeven_offset_percent: settings.breakeven_offset_percent,
-    }))
+    if (!settings || dirty.current) return
+    setForm(formFromSettings(settings))
   }, [settings])
+
+  function patchForm(patch: Partial<StrategyForm>) {
+    dirty.current = true
+    setForm((prev) => ({ ...prev, ...patch }))
+  }
 
   return (
     <div className="px-4 lg:px-6">
@@ -75,7 +105,7 @@ export function StrategyPanel({
               <Label>Режим объёма</Label>
               <Select
                 value={form.risk_mode}
-                onValueChange={(value) => setForm({ ...form, risk_mode: value })}
+                onValueChange={(value) => patchForm({ risk_mode: value })}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -92,7 +122,7 @@ export function StrategyPanel({
                 type="number"
                 className="font-mono tabular-nums"
                 value={form.leverage}
-                onChange={(e) => setForm({ ...form, leverage: Number(e.target.value) })}
+                onChange={(e) => patchForm({ leverage: Number(e.target.value) })}
               />
             </div>
             <div className="grid gap-1.5">
@@ -101,7 +131,7 @@ export function StrategyPanel({
                 type="number"
                 className="font-mono tabular-nums"
                 value={form.risk_usdt}
-                onChange={(e) => setForm({ ...form, risk_usdt: Number(e.target.value) })}
+                onChange={(e) => patchForm({ risk_usdt: Number(e.target.value) })}
               />
             </div>
             <div className="grid gap-1.5">
@@ -110,14 +140,25 @@ export function StrategyPanel({
                 type="number"
                 className="font-mono tabular-nums"
                 value={form.risk_percent}
-                onChange={(e) => setForm({ ...form, risk_percent: Number(e.target.value) })}
+                onChange={(e) => patchForm({ risk_percent: Number(e.target.value) })}
               />
             </div>
           </div>
           <label className="flex items-center gap-2 text-sm">
             <Switch
+              checked={form.one_trade_per_symbol}
+              onCheckedChange={(value) => patchForm({ one_trade_per_symbol: value })}
+            />
+            Запретить повторные сделки по одному инструменту
+          </label>
+          <p className="text-xs text-muted-foreground">
+            Если по тикеру уже есть позиция, лимитный ордер или открытая сделка, новый вход
+            пропускается.
+          </p>
+          <label className="flex items-center gap-2 text-sm">
+            <Switch
               checked={form.breakeven_enabled}
-              onCheckedChange={(value) => setForm({ ...form, breakeven_enabled: value })}
+              onCheckedChange={(value) => patchForm({ breakeven_enabled: value })}
             />
             Включить безубыток
           </label>
@@ -126,7 +167,7 @@ export function StrategyPanel({
               <Label>Триггер</Label>
               <Select
                 value={form.breakeven_trigger}
-                onValueChange={(value) => setForm({ ...form, breakeven_trigger: value })}
+                onValueChange={(value) => patchForm({ breakeven_trigger: value })}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -144,7 +185,7 @@ export function StrategyPanel({
                 className="font-mono tabular-nums"
                 value={form.breakeven_offset_percent}
                 onChange={(e) =>
-                  setForm({ ...form, breakeven_offset_percent: Number(e.target.value) })
+                  patchForm({ breakeven_offset_percent: Number(e.target.value) })
                 }
               />
             </div>
@@ -157,6 +198,7 @@ export function StrategyPanel({
                     method: "POST",
                     body: JSON.stringify(form),
                   })
+                  dirty.current = false
                   setForm({ ...form, llm_api_key: "" })
                   await onRefresh()
                   setMessage("Настройки сохранены.")
