@@ -372,6 +372,7 @@ export function ConnectionsPanel({
                     body: JSON.stringify({
                       ...llmPayload,
                       risk_mode: settings.risk_mode,
+                      risk_basis: settings.risk_basis,
                       risk_usdt: settings.risk_usdt,
                       risk_percent: settings.risk_percent,
                       leverage: settings.leverage,
@@ -398,6 +399,7 @@ export function ConnectionsPanel({
                       body: JSON.stringify({
                         ...llmPayload,
                         risk_mode: settings.risk_mode,
+                        risk_basis: settings.risk_basis,
                         risk_usdt: settings.risk_usdt,
                         risk_percent: settings.risk_percent,
                         leverage: settings.leverage,

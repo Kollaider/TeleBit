@@ -311,6 +311,7 @@ function bindUi() {
           grok_model: $("grok-model").value,
           llm_enabled: $("llm-enabled").checked,
           risk_mode: $("risk-mode").value,
+          risk_basis: "margin",
           risk_usdt: Number($("risk-usdt").value),
           risk_percent: Number($("risk-percent").value),
           leverage: Number($("leverage").value),

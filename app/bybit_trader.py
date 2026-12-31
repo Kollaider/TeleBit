@@ -37,6 +37,49 @@ def margin_usdt(settings: dict[str, Any]) -> float:
     return max(0.0, float(settings.get("risk_usdt") or 10))
 
 
+def stop_distance_ratio(entry: float | None, stop: float | None) -> float | None:
+    if entry is None or stop is None:
+        return None
+    price = float(entry)
+    level = float(stop)
+    if price <= 0 or level <= 0:
+        return None
+    distance = abs(price - level) / price
+    return distance if distance > 0 else None
+
+
+def position_notional_usdt(
+    settings: dict[str, Any],
+    leverage: int,
+    entry: float | None = None,
+    stop: float | None = None,
+) -> float:
+    budget = margin_usdt(settings)
+    lev = max(1, int(leverage or 1))
+    if str(settings.get("risk_basis") or "margin") == "stop":
+        distance = stop_distance_ratio(entry, stop)
+        if distance:
+            notional = budget / distance
+        else:
+            notional = budget * lev
+    else:
+        notional = budget * lev
+    balance = float(settings.get("bybit_balance_usdt") or 0)
+    if balance > 0:
+        notional = min(notional, balance * lev)
+    return max(0.0, notional)
+
+
+def position_margin_usdt(
+    settings: dict[str, Any],
+    leverage: int,
+    entry: float | None = None,
+    stop: float | None = None,
+) -> float:
+    lev = max(1, int(leverage or 1))
+    return position_notional_usdt(settings, lev, entry, stop) / lev
+
+
 def split_tp_quantities(qty: str, count: int, step: str | float) -> list[str]:
     if count <= 0:
         return []
@@ -402,9 +445,9 @@ class BybitTrader:
         entry = entry_anchor(parsed) or last
         market = bool(parsed.open_at_market or parsed.order_kind == "MARKET" or entry_anchor(parsed) is None)
         price = last if market else float(entry)
-        qty = self._qty(settings, leverage, price, spec)
-        self._ensure_leverage(client, symbol, leverage)
         stop = parsed.stop.value if parsed.stop and parsed.stop.kind == "price" else None
+        qty = self._qty(settings, leverage, price, spec, stop)
+        self._ensure_leverage(client, symbol, leverage)
         tps = [item.level.value for item in parsed.take_profits if item.level.kind == "price"]
         tick = spec["tick"]
         order_kwargs: dict[str, Any] = {
@@ -618,9 +661,15 @@ class BybitTrader:
             raise RuntimeError(f"Нет цены {symbol}")
         return price
 
-    def _qty(self, settings: dict[str, Any], leverage: int, price: float, spec: dict[str, Any]) -> str:
-        margin = margin_usdt(settings)
-        notional = margin * max(1, leverage)
+    def _qty(
+        self,
+        settings: dict[str, Any],
+        leverage: int,
+        price: float,
+        spec: dict[str, Any],
+        stop: float | None = None,
+    ) -> str:
+        notional = position_notional_usdt(settings, leverage, price, stop)
         if spec["min_notional"] and notional < spec["min_notional"]:
             notional = spec["min_notional"]
         raw = notional / price if price else 0

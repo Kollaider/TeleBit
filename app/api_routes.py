@@ -183,6 +183,7 @@ async def save_settings(body: TradeSettingsIn):
     await db.set_setting("grok_model", resolve_model(body.grok_model, provider))
     await db.set_setting("llm_enabled", "1" if body.llm_enabled else "0")
     await db.set_setting("risk_mode", body.risk_mode)
+    await db.set_setting("risk_basis", body.risk_basis)
     await db.set_setting("risk_usdt", str(body.risk_usdt))
     await db.set_setting("risk_percent", str(body.risk_percent))
     await db.set_setting("leverage", str(body.leverage))

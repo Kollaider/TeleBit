@@ -97,15 +97,17 @@ function formatPct(value: number | undefined): string {
 
 function strategySummary(settings: PublicSettings | null, result: BacktestResult | null): string {
   const riskMode = result?.params?.risk_mode || settings?.risk_mode || "percent"
+  const riskBasis = result?.params?.risk_basis || settings?.risk_basis || "margin"
   const riskPercent = result?.params?.risk_percent ?? settings?.risk_percent ?? 1
   const riskUsdt = result?.params?.risk_usdt ?? settings?.risk_usdt ?? 10
   const leverage = result?.params?.leverage ?? settings?.leverage ?? 10
   const balance = result?.start_balance_usdt ?? result?.params?.start_balance_usdt
   const risk =
     riskMode === "usdt" ? `${riskUsdt} USDT` : `${riskPercent}% депозита`
+  const basis = riskBasis === "stop" ? "по SL" : "маржа × плечо"
   const deposit =
     balance != null ? ` · депозит ${Number(balance).toFixed(2)} USDT` : ""
-  return `Риск ${risk} · плечо ${leverage}${deposit}`
+  return `Риск ${risk} · ${basis} · плечо ${leverage}${deposit}`
 }
 
 export function CalibrationBacktestPanel({

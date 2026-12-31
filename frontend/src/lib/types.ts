@@ -72,6 +72,7 @@ export interface PublicSettings {
   bybit_connected: boolean
   bybit_balance_usdt: string
   risk_mode: "usdt" | "percent" | string
+  risk_basis: "margin" | "stop" | string
   risk_usdt: number
   risk_percent: number
   leverage: number
@@ -251,6 +252,7 @@ export interface BacktestResult {
   }[]
   params?: {
     risk_mode?: string
+    risk_basis?: string
     risk_usdt?: number
     risk_percent?: number
     leverage?: number

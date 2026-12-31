@@ -404,6 +404,32 @@ class BacktestSimTests(unittest.TestCase):
         self.assertEqual(trades[0]["pnl_usdt"], 1.0)
         self.assertEqual(end, 1001.0)
 
+    def test_stop_risk_sizes_from_stop_distance(self) -> None:
+        settings = {
+            "risk_mode": "percent",
+            "risk_basis": "stop",
+            "risk_percent": 5,
+            "risk_usdt": 10,
+            "leverage": 10,
+            "bybit_balance_usdt": 1000,
+        }
+        trades = [
+            {
+                "status": "closed_loss",
+                "pnl_pct": -15.0,
+                "entry_price": 100.0,
+                "stop": 98.5,
+                "leverage": 10,
+                "entry_ts": 1,
+                "exit_ts": 2,
+                "signal_ts": 1,
+                "msg_id": 1,
+            }
+        ]
+        apply_risk_to_trades(trades, settings, 1000.0)
+        self.assertAlmostEqual(trades[0]["margin_usdt"], (50 / 0.015) / 10, places=6)
+        self.assertAlmostEqual(trades[0]["pnl_usdt"], -50.0, places=4)
+
     def test_risk_usdt_mode_uses_fixed_margin(self) -> None:
         settings = {"risk_mode": "usdt", "risk_usdt": 25, "risk_percent": 1}
         self.assertEqual(trade_margin_usdt(settings, 1000), 25.0)

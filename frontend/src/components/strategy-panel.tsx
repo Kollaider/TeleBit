@@ -27,6 +27,7 @@ type StrategyForm = {
   grok_model: string
   llm_enabled: boolean
   risk_mode: string
+  risk_basis: string
   risk_usdt: number
   risk_percent: number
   leverage: number
@@ -43,6 +44,7 @@ const EMPTY_FORM: StrategyForm = {
   grok_model: "grok-3-mini",
   llm_enabled: true,
   risk_mode: "percent",
+  risk_basis: "margin",
   risk_usdt: 10,
   risk_percent: 1,
   leverage: 10,
@@ -60,6 +62,7 @@ function formFromSettings(settings: PublicSettings): StrategyForm {
     grok_model: settings.grok_model,
     llm_enabled: settings.llm_enabled,
     risk_mode: settings.risk_mode,
+    risk_basis: settings.risk_basis || "margin",
     risk_usdt: settings.risk_usdt,
     risk_percent: settings.risk_percent,
     leverage: settings.leverage,
@@ -117,6 +120,21 @@ export function StrategyPanel({
               </Select>
             </div>
             <div className="grid gap-1.5">
+              <Label>Расчёт риска</Label>
+              <Select
+                value={form.risk_basis}
+                onValueChange={(value) => patchForm({ risk_basis: value })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="margin">Маржа × плечо</SelectItem>
+                  <SelectItem value="stop">По стоп-лоссу</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
               <Label>Плечо</Label>
               <Input
                 type="number"
@@ -125,25 +143,33 @@ export function StrategyPanel({
                 onChange={(e) => patchForm({ leverage: Number(e.target.value) })}
               />
             </div>
-            <div className="grid gap-1.5">
-              <Label>Объём, USDT</Label>
-              <Input
-                type="number"
-                className="font-mono tabular-nums"
-                value={form.risk_usdt}
-                onChange={(e) => patchForm({ risk_usdt: Number(e.target.value) })}
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label>Риск, %</Label>
-              <Input
-                type="number"
-                className="font-mono tabular-nums"
-                value={form.risk_percent}
-                onChange={(e) => patchForm({ risk_percent: Number(e.target.value) })}
-              />
-            </div>
+            {form.risk_mode === "usdt" ? (
+              <div className="grid gap-1.5">
+                <Label>{form.risk_basis === "stop" ? "Потеря по SL, USDT" : "Объём, USDT"}</Label>
+                <Input
+                  type="number"
+                  className="font-mono tabular-nums"
+                  value={form.risk_usdt}
+                  onChange={(e) => patchForm({ risk_usdt: Number(e.target.value) })}
+                />
+              </div>
+            ) : (
+              <div className="grid gap-1.5">
+                <Label>{form.risk_basis === "stop" ? "Риск по SL, %" : "Маржа, %"}</Label>
+                <Input
+                  type="number"
+                  className="font-mono tabular-nums"
+                  value={form.risk_percent}
+                  onChange={(e) => patchForm({ risk_percent: Number(e.target.value) })}
+                />
+              </div>
+            )}
           </div>
+          <p className="text-xs text-muted-foreground">
+            {form.risk_basis === "stop"
+              ? "Объём считается так, чтобы при срабатывании стопа потеря равнялась риску. Плечо меняет только маржу."
+              : "Риск задаёт маржу сделки. Объём позиции = маржа × плечо, поэтому плечо увеличивает прибыль и убыток."}
+          </p>
           <label className="flex items-center gap-2 text-sm">
             <Switch
               checked={form.one_trade_per_symbol}

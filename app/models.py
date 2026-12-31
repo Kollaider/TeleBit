@@ -90,6 +90,7 @@ class TradeSettingsIn(BaseModel):
     grok_model: str = "grok-3-mini"
     llm_enabled: bool = True
     risk_mode: Literal["usdt", "percent"] = "percent"
+    risk_basis: Literal["margin", "stop"] = "margin"
     risk_usdt: float = 10.0
     risk_percent: float = 1.0
     leverage: int = 10

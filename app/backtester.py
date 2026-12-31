@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from app.ai_parser import parse_signal
-from app.bybit_trader import bybit_trader, margin_usdt
+from app.bybit_trader import bybit_trader, margin_usdt, position_margin_usdt
 from app.channel_profiler import (
     apply_symbol_aliases,
     listed_price_multiplier,
@@ -397,6 +397,7 @@ def _be_stop(side: str, entry: float, offset_percent: float) -> float:
 def strategy_snapshot(settings: dict[str, Any], start_balance: float) -> dict[str, Any]:
     return {
         "risk_mode": str(settings.get("risk_mode") or "percent"),
+        "risk_basis": str(settings.get("risk_basis") or "margin"),
         "risk_usdt": float(settings.get("risk_usdt") or 10),
         "risk_percent": float(settings.get("risk_percent") or 1),
         "leverage": int(settings.get("leverage") or 10),
@@ -409,10 +410,18 @@ def strategy_snapshot(settings: dict[str, Any], start_balance: float) -> dict[st
     }
 
 
-def trade_margin_usdt(settings: dict[str, Any], equity: float) -> float:
+def trade_margin_usdt(
+    settings: dict[str, Any],
+    equity: float,
+    *,
+    leverage: int | None = None,
+    entry: float | None = None,
+    stop: float | None = None,
+) -> float:
     sized = dict(settings)
     sized["bybit_balance_usdt"] = equity
-    margin = margin_usdt(sized)
+    lev = max(1, int(leverage or settings.get("leverage") or 1))
+    margin = position_margin_usdt(sized, lev, entry, stop)
     if equity > 0:
         return max(0.0, min(margin, equity))
     return max(0.0, margin)
@@ -459,7 +468,13 @@ def apply_risk_to_trades(
             item["pnl_usdt"] = 0.0
             item["pnl_account_pct"] = 0.0
             continue
-        wanted = trade_margin_usdt(settings, equity if equity > 0 else start_balance)
+        wanted = trade_margin_usdt(
+            settings,
+            equity if equity > 0 else start_balance,
+            leverage=int(item.get("leverage") or settings.get("leverage") or 1),
+            entry=float(item["entry_price"]) if item.get("entry_price") is not None else None,
+            stop=float(item["stop"]) if item.get("stop") is not None else None,
+        )
         if equity > 0:
             margin = min(wanted, max(0.0, equity - reserved))
         else:
