@@ -74,6 +74,21 @@ function formFromSettings(settings: PublicSettings): StrategyForm {
   }
 }
 
+function formsEqual(left: StrategyForm, right: StrategyForm) {
+  return (
+    left.risk_mode === right.risk_mode &&
+    left.risk_basis === right.risk_basis &&
+    left.risk_usdt === right.risk_usdt &&
+    left.risk_percent === right.risk_percent &&
+    left.leverage === right.leverage &&
+    left.breakeven_enabled === right.breakeven_enabled &&
+    left.breakeven_trigger === right.breakeven_trigger &&
+    left.breakeven_trigger_percent === right.breakeven_trigger_percent &&
+    left.breakeven_offset_percent === right.breakeven_offset_percent &&
+    left.one_trade_per_symbol === right.one_trade_per_symbol
+  )
+}
+
 export function StrategyPanel({
   settings,
   onRefresh,
@@ -83,7 +98,10 @@ export function StrategyPanel({
 }) {
   const [form, setForm] = useState<StrategyForm>(EMPTY_FORM)
   const [message, setMessage] = useState("")
+  const [saving, setSaving] = useState(false)
   const dirty = useRef(false)
+  const savedForm = settings ? formFromSettings(settings) : null
+  const changed = Boolean(savedForm && !formsEqual(form, savedForm))
 
   useEffect(() => {
     if (!settings || dirty.current) return
@@ -110,7 +128,7 @@ export function StrategyPanel({
                 value={form.risk_mode}
                 onValueChange={(value) => patchForm({ risk_mode: value })}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -125,7 +143,7 @@ export function StrategyPanel({
                 value={form.risk_basis}
                 onValueChange={(value) => patchForm({ risk_basis: value })}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -188,38 +206,55 @@ export function StrategyPanel({
             />
             Включить безубыток
           </label>
-          <div className="grid gap-3 md:grid-cols-2">
-            <div className="grid gap-1.5">
-              <Label>Триггер</Label>
-              <Select
-                value={form.breakeven_trigger}
-                onValueChange={(value) => patchForm({ breakeven_trigger: value })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="tp1">После TP1</SelectItem>
-                  <SelectItem value="percent">После +X%</SelectItem>
-                </SelectContent>
-              </Select>
+          {form.breakeven_enabled ? (
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label>Триггер</Label>
+                <Select
+                  value={form.breakeven_trigger}
+                  onValueChange={(value) => patchForm({ breakeven_trigger: value })}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="tp1">После TP1</SelectItem>
+                    <SelectItem value="percent">После +X%</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              {form.breakeven_trigger === "percent" ? (
+                <div className="grid gap-1.5">
+                  <Label>Триггер, %</Label>
+                  <Input
+                    type="number"
+                    className="font-mono tabular-nums"
+                    value={form.breakeven_trigger_percent}
+                    onChange={(e) =>
+                      patchForm({ breakeven_trigger_percent: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              ) : null}
+              <div className="grid gap-1.5">
+                <Label>Отступ, %</Label>
+                <Input
+                  type="number"
+                  className="font-mono tabular-nums"
+                  value={form.breakeven_offset_percent}
+                  onChange={(e) =>
+                    patchForm({ breakeven_offset_percent: Number(e.target.value) })
+                  }
+                />
+              </div>
             </div>
-            <div className="grid gap-1.5">
-              <Label>Отступ, %</Label>
-              <Input
-                type="number"
-                className="font-mono tabular-nums"
-                value={form.breakeven_offset_percent}
-                onChange={(e) =>
-                  patchForm({ breakeven_offset_percent: Number(e.target.value) })
-                }
-              />
-            </div>
-          </div>
+          ) : null}
           <div className="flex gap-2">
             <Button
+              disabled={!changed || saving}
               onClick={async () => {
                 try {
+                  setSaving(true)
                   await api("/api/settings", {
                     method: "POST",
                     body: JSON.stringify(form),
@@ -230,6 +265,8 @@ export function StrategyPanel({
                   setMessage("Настройки сохранены.")
                 } catch (err) {
                   setMessage(err instanceof Error ? err.message : String(err))
+                } finally {
+                  setSaving(false)
                 }
               }}
             >
