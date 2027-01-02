@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
 import type {
   DashboardStats,
   LogRow,
-  PnlPoint,
   PublicSettings,
   SignalRow,
   StatusResponse,
@@ -65,21 +64,7 @@ const EMPTY_STATS: DashboardStats = {
   pnl_week: 0,
   pnl_month: 0,
   winrate: 0,
-}
-
-function buildPnlSeries(signals: SignalRow[], days: number): PnlPoint[] {
-  const today = new Date()
-  const points: PnlPoint[] = []
-  for (let offset = days - 1; offset >= 0; offset -= 1) {
-    const day = new Date(today)
-    day.setDate(today.getDate() - offset)
-    const key = day.toISOString().slice(0, 10)
-    const pnl = signals
-      .filter((row) => (row.parsed_at || "").slice(0, 10) === key)
-      .reduce((sum, row) => sum + Number(row.pnl || 0), 0)
-    points.push({ date: key, pnl })
-  }
-  return points
+  pnl_series: [],
 }
 
 export function useTelebit() {
@@ -187,7 +172,7 @@ export function useTelebit() {
     }
   }, [refresh])
 
-  const pnlSeries = useMemo(() => buildPnlSeries(signals, 30), [signals])
+  const pnlSeries = stats.pnl_series || []
 
   return {
     telegram,

@@ -91,6 +91,7 @@ export interface DashboardStats {
   pnl_week?: number
   pnl_month?: number
   winrate: number
+  pnl_series?: PnlPoint[]
 }
 
 export interface SignalRow {
@@ -106,6 +107,7 @@ export interface SignalRow {
   trade_status?: string | null
   trade_id?: string | null
   pnl?: number | null
+  closed_at?: string | null
   text?: string
 }
 

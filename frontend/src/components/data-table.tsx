@@ -46,7 +46,11 @@ const STATUS_LABELS: Record<string, string> = {
   breakeven: "Безубыток",
   skipped: "Пропущен",
   pending: "Лимит",
+  closed_win: "Прибыль",
+  closed_loss: "Убыток",
 }
+
+const CLOSED_STATUSES = new Set(["closed_win", "closed_loss"])
 
 const features = tableFeatures({
   columnFilteringFeature,
@@ -132,6 +136,20 @@ const columns = columnHelper.columns([
     header: "Статус",
     cell: ({ row }) => {
       const status = statusOf(row.original)
+      if (status === "closed_win") {
+        return (
+          <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+            {STATUS_LABELS[status]}
+          </Badge>
+        )
+      }
+      if (status === "closed_loss") {
+        return (
+          <Badge className="border-rose-500/30 bg-rose-500/10 text-rose-500">
+            {STATUS_LABELS[status]}
+          </Badge>
+        )
+      }
       return (
         <Badge variant="outline">{STATUS_LABELS[status] || status}</Badge>
       )
@@ -150,12 +168,16 @@ const columns = columnHelper.columns([
       </Button>
     ),
     cell: ({ row }) => {
-      const pnl = Number(row.original.pnl || 0)
+      const status = statusOf(row.original)
+      if (!CLOSED_STATUSES.has(status) || row.original.pnl == null) {
+        return <span className="font-mono tabular-nums text-muted-foreground">—</span>
+      }
+      const pnl = Number(row.original.pnl)
       return (
         <span
-          className={`font-mono tabular-nums ${pnl >= 0 ? "text-emerald-500" : "text-rose-500"}`}
+          className={`font-mono tabular-nums ${pnl > 0 ? "text-emerald-500" : pnl < 0 ? "text-rose-500" : "text-muted-foreground"}`}
         >
-          {pnl >= 0 ? "+" : ""}
+          {pnl > 0 ? "+" : ""}
           {pnl.toFixed(2)}
         </span>
       )
@@ -217,6 +239,9 @@ export function DataTable({ data }: { data: SignalRow[] }) {
             <SelectItem value="executed">Исполнен</SelectItem>
             <SelectItem value="error">Ошибка</SelectItem>
             <SelectItem value="breakeven">Безубыток</SelectItem>
+            <SelectItem value="pending">Лимит</SelectItem>
+            <SelectItem value="closed_win">Прибыль</SelectItem>
+            <SelectItem value="closed_loss">Убыток</SelectItem>
           </SelectContent>
         </Select>
       </div>

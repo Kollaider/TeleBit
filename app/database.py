@@ -496,6 +496,14 @@ class Database:
             item["details"] = {}
         return item
 
+    def _trade_from_row(self, row: Any) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item.get("details") or "{}")
+        except json.JSONDecodeError:
+            item["details"] = {}
+        return item
+
     async def list_open_trades(self) -> list[dict[str, Any]]:
         cursor = await self.db.execute(
             """
@@ -505,15 +513,12 @@ class Database:
             """
         )
         rows = await cursor.fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["details"] = json.loads(item.get("details") or "{}")
-            except json.JSONDecodeError:
-                item["details"] = {}
-            result.append(item)
-        return result
+        return [self._trade_from_row(row) for row in rows]
+
+    async def list_trades(self) -> list[dict[str, Any]]:
+        cursor = await self.db.execute("SELECT * FROM trades ORDER BY created_at ASC")
+        rows = await cursor.fetchall()
+        return [self._trade_from_row(row) for row in rows]
 
     async def signal_row_for_message(self, channel_id: str, msg_id: int) -> dict[str, Any] | None:
         cursor = await self.db.execute(
@@ -578,10 +583,29 @@ class Database:
             )
         await self.db.commit()
 
+    async def save_closed_trade(
+        self,
+        trade_id: str,
+        status: str,
+        pnl: float,
+        details: dict[str, Any],
+        closed_at: str | None = None,
+    ) -> None:
+        stamp = closed_at or utc_now()
+        await self.db.execute(
+            """
+            UPDATE trades
+            SET status = ?, pnl = ?, details = ?, closed_at = ?
+            WHERE trade_id = ?
+            """,
+            (status, float(pnl), json.dumps(details, ensure_ascii=False), stamp, trade_id),
+        )
+        await self.db.commit()
+
     async def list_recent_signals(self, limit: int = 50) -> list[dict[str, Any]]:
         cursor = await self.db.execute(
             """
-            SELECT s.*, t.status AS trade_status, t.trade_id, t.pnl
+            SELECT s.*, t.status AS trade_status, t.trade_id, t.pnl, t.closed_at
             FROM signals s
             LEFT JOIN trades t ON t.signal_id = s.signal_id
             ORDER BY s.parsed_at DESC
@@ -607,14 +631,10 @@ class Database:
             "SELECT COUNT(*) AS n FROM trades WHERE status IN ('executed', 'recognized', 'breakeven')"
         )
         open_positions = int((await opened.fetchone())["n"])
-        pnl_row = await self.db.execute("SELECT COALESCE(SUM(pnl), 0) AS pnl FROM trades")
-        pnl = float((await pnl_row.fetchone())["pnl"])
-        closed = await self.db.execute(
-            "SELECT COUNT(*) AS n FROM trades WHERE status IN ('closed_win', 'closed_loss')"
-        )
-        closed_n = int((await closed.fetchone())["n"])
-        wins = await self.db.execute("SELECT COUNT(*) AS n FROM trades WHERE status = 'closed_win'")
-        win_n = int((await wins.fetchone())["n"])
+        closed_rows = await self._closed_result_rows()
+        pnl = sum(float(row["pnl"] or 0) for row in closed_rows)
+        closed_n = len(closed_rows)
+        win_n = sum(1 for row in closed_rows if float(row["pnl"] or 0) > 0)
         winrate = round((win_n / closed_n) * 100, 1) if closed_n else 0.0
         today_start, week_start, month_start = _period_starts_utc()
         return {
@@ -625,19 +645,54 @@ class Database:
             "pnl_week": await self._closed_pnl_since(week_start),
             "pnl_month": await self._closed_pnl_since(month_start),
             "winrate": winrate,
+            "pnl_series": await self.closed_pnl_series(30),
         }
+
+    async def _closed_result_rows(self) -> list[dict[str, Any]]:
+        cursor = await self.db.execute(
+            """
+            SELECT t.pnl, COALESCE(t.closed_at, t.created_at) AS closed_at
+            FROM trades t
+            LEFT JOIN signals s ON s.signal_id = t.signal_id
+            WHERE t.status IN ('closed_win', 'closed_loss')
+              AND (s.action IS NULL OR s.action = 'NEW_ORDER')
+            """
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
 
     async def _closed_pnl_since(self, since_utc: str) -> float:
         row = await self.db.execute(
             """
-            SELECT COALESCE(SUM(pnl), 0) AS pnl
-            FROM trades
-            WHERE status IN ('closed_win', 'closed_loss')
-              AND COALESCE(closed_at, created_at) >= ?
+            SELECT COALESCE(SUM(t.pnl), 0) AS pnl
+            FROM trades t
+            LEFT JOIN signals s ON s.signal_id = t.signal_id
+            WHERE t.status IN ('closed_win', 'closed_loss')
+              AND (s.action IS NULL OR s.action = 'NEW_ORDER')
+              AND COALESCE(t.closed_at, t.created_at) >= ?
             """,
             (since_utc,),
         )
         return round(float((await row.fetchone())["pnl"]), 4)
+
+    async def closed_pnl_series(self, days: int = 30) -> list[dict[str, Any]]:
+        now = datetime.now().astimezone()
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=max(1, days) - 1)
+        buckets = {
+            (start + timedelta(days=offset)).date().isoformat(): 0.0
+            for offset in range(max(1, days))
+        }
+        for row in await self._closed_result_rows():
+            stamp = str(row.get("closed_at") or "")
+            if not stamp:
+                continue
+            try:
+                local_day = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date().isoformat()
+            except ValueError:
+                continue
+            if local_day in buckets:
+                buckets[local_day] += float(row.get("pnl") or 0)
+        return [{"date": day, "pnl": round(value, 4)} for day, value in buckets.items()]
 
     async def add_log(self, ts: str, level: str, message: str) -> None:
         await self.db.execute(

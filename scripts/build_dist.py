@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,6 +16,17 @@ APP_DIST = DIST_ROOT / "TeleBit"
 BUILD_DIR = ROOT / "build"
 PUBLIC_KEY = ROOT / "licensing" / "keys" / "public.pem"
 FRONTEND_DIST = FRONTEND / "dist"
+PACKAGING = ROOT / "packaging"
+ZIP_PATH = DIST_ROOT / "TeleBit.zip"
+PROGRAM_ITEMS = (
+    "TeleBit.exe",
+    "_internal",
+    "ui",
+    "licensing",
+    "README.txt",
+    "update.bat",
+    "update.ps1",
+)
 
 
 def app_version() -> str:
@@ -76,12 +88,40 @@ def write_readme(target: Path) -> None:
 
 Ключи Telegram, Bybit и LLM (Grok или DeepSeek) вводятся в интерфейсе после активации.
 Данные хранятся в папке data рядом с TeleBit.exe.
+
+Первая установка:
+1. Распакуйте архив.
+2. Запустите TeleBit.exe.
+
+Обновление без потери сессий и базы:
+1. Остановите TeleBit.exe.
+2. Распакуйте новый архив в отдельную папку, не поверх рабочей.
+3. Запустите update.bat и укажите путь к рабочей папке TeleBit.
+Скрипт заменит только программные файлы. Папка data не копируется и не удаляется.
 """
     (target / "README.txt").write_text(text, encoding="utf-8")
 
 
-def ensure_data_dir(target: Path) -> None:
-    (target / "data").mkdir(parents=True, exist_ok=True)
+def copy_update_scripts(target: Path) -> None:
+    for name in ("update.bat", "update.ps1"):
+        src = PACKAGING / name
+        if not src.is_file():
+            raise SystemExit(f"Не найден {src}")
+        shutil.copy2(src, target / name)
+
+
+def make_zip(source: Path, zip_path: Path) -> None:
+    if zip_path.exists():
+        zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for item in source.rglob("*"):
+            if not item.is_file():
+                continue
+            relative = item.relative_to(source)
+            if relative.parts and relative.parts[0].lower() == "data":
+                continue
+            archive.write(item, Path("TeleBit") / relative)
+    print(f"Архив готов: {zip_path}", flush=True)
 
 
 def package_pyinstaller() -> Path:
@@ -156,16 +196,21 @@ def assemble(built_backend: Path) -> None:
         raise SystemExit("В поставке нет TeleBit.exe")
     copy_ui(APP_DIST)
     copy_public_key(APP_DIST)
+    copy_update_scripts(APP_DIST)
     write_readme(APP_DIST)
-    ensure_data_dir(APP_DIST)
     forbidden = [
         APP_DIST / "licensing" / "keys" / "private.pem",
         APP_DIST / "licensing" / "issuer",
         APP_DIST / ".env",
+        APP_DIST / "data",
     ]
+    data_dir = APP_DIST / "data"
+    if data_dir.exists():
+        shutil.rmtree(data_dir)
     for path in forbidden:
         if path.exists():
             raise SystemExit(f"В поставку попал запрещённый путь: {path}")
+    make_zip(APP_DIST, ZIP_PATH)
     print(f"Поставка готова: {APP_DIST}", flush=True)
     print(f"Запуск: {APP_DIST / 'TeleBit.exe'}", flush=True)
 

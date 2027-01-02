@@ -18,7 +18,7 @@ help:
 	@echo make install  - uv sync и npm install
 	@echo make backend  - только FastAPI на 127.0.0.1:8765
 	@echo make frontend - только Vite на 127.0.0.1:5173
-	@echo make dist     - собрать поставку dist/TeleBit без исходников
+	@echo make dist     - собрать поставку dist/TeleBit и архив dist/TeleBit.zip
 
 install:
 	uv sync

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any
 
@@ -18,6 +20,8 @@ from app.ws_hub import hub
 log = logging.getLogger("telebit")
 
 _OPEN_STATUSES = {"executed", "recognized", "breakeven", "pending"}
+_CLOSED_STATUSES = {"closed_win", "closed_loss"}
+_QTY_MATCH_RATIO = 0.99
 
 
 def round_step(value: float, step: str | float, *, down: bool = True) -> str:
@@ -131,12 +135,80 @@ def symbol_has_exposure(
     return False
 
 
+def stamp_to_ms(stamp: str | None) -> int:
+    if not stamp:
+        return 0
+    text = str(stamp).replace("Z", "+00:00")
+    try:
+        return int(datetime.fromisoformat(text).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def ms_to_stamp(value: int) -> str:
+    return (
+        datetime.fromtimestamp(max(0, int(value)) / 1000, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def closed_pnl_close_ms(row: dict[str, Any]) -> int:
+    created = int(row.get("createdTime") or 0)
+    updated = int(row.get("updatedTime") or 0)
+    return max(created, updated)
+
+
+def match_closed_pnl(
+    rows: list[dict[str, Any]],
+    *,
+    since_ms: int,
+    until_ms: int | None = None,
+    qty: float | None = None,
+    used_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Собрать realized PnL сделки из записей Bybit closed PnL."""
+    taken = used_ids or set()
+    selected: list[dict[str, Any]] = []
+    closed_size = 0.0
+    target = float(qty or 0)
+    ordered = sorted(rows, key=closed_pnl_close_ms)
+    for row in ordered:
+        order_id = str(row.get("orderId") or "")
+        if order_id and order_id in taken:
+            continue
+        close_ms = closed_pnl_close_ms(row)
+        if close_ms <= 0 or close_ms < since_ms:
+            continue
+        if until_ms is not None and close_ms >= until_ms:
+            continue
+        selected.append(row)
+        closed_size += float(row.get("closedSize") or row.get("qty") or 0)
+        if target > 0 and closed_size + 1e-12 >= target * _QTY_MATCH_RATIO:
+            break
+    if not selected:
+        return None
+    if target > 0 and closed_size + 1e-12 < target * _QTY_MATCH_RATIO:
+        return None
+    pnl = sum(float(row.get("closedPnl") or 0) for row in selected)
+    close_ms = max(closed_pnl_close_ms(row) for row in selected)
+    ids = [str(row.get("orderId") or "") for row in selected if row.get("orderId")]
+    return {"pnl": pnl, "closed_at": ms_to_stamp(close_ms), "ids": ids, "closed_size": closed_size}
+
+
+def closed_trade_status(pnl: float) -> str:
+    return "closed_win" if float(pnl) > 0 else "closed_loss"
+
+
 class BybitTrader:
     """Проверка ключей, выставление ордеров и сопровождение позиций."""
 
     def __init__(self) -> None:
         self._monitor_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        self._last_reconcile_at = 0.0
+        self._pnl_wait_logged: set[str] = set()
 
     def _client(self, api_key: str, api_secret: str, demo: bool) -> HTTP:
         return HTTP(testnet=False, demo=demo, api_key=api_key, api_secret=api_secret)
@@ -265,6 +337,10 @@ class BybitTrader:
         return data
 
     async def positions(self) -> list[dict[str, Any]]:
+        loaded = await self._load_positions()
+        return loaded or []
+
+    async def _load_positions(self) -> list[dict[str, Any]] | None:
         settings = await db.public_settings()
         if not settings["bybit_connected"]:
             return []
@@ -276,7 +352,7 @@ class BybitTrader:
             return await asyncio.to_thread(self._fetch_positions, key, secret, bool(settings["bybit_demo"]))
         except Exception as exc:
             log.warning("Не удалось получить позиции Bybit: %s", exc)
-            return []
+            return None
 
     async def status(self) -> dict[str, Any]:
         settings = await db.public_settings()
@@ -348,9 +424,29 @@ class BybitTrader:
                             f"{'исполнен' if result.get('filled') else 'лимит выставлен'}, плечо {lev}.",
                         )
             elif parsed.action == "CLOSE_ALL":
+                open_trade = next(
+                    (
+                        item
+                        for item in await db.list_open_trades()
+                        if str(item.get("symbol") or "") == str(parsed.symbol or "")
+                    ),
+                    None,
+                )
                 result = await self._close_position(parsed.symbol, parsed.side, 100)
+                realized = await self._await_closed_match(
+                    open_trade
+                    or {
+                        "symbol": parsed.symbol,
+                        "qty": result.get("qty"),
+                        "created_at": utc_now(),
+                    }
+                )
+                if realized is not None:
+                    result["pnl"] = realized["pnl"]
+                    details["pnl_source"] = "bybit_closed"
+                    details["closed_pnl_ids"] = realized["ids"]
                 details.update(result)
-                status = "closed_win" if float(result.get("pnl") or 0) >= 0 else "closed_loss"
+                status = closed_trade_status(float(result.get("pnl") or 0))
                 await hub.emit_log("INFO", f"Bybit: закрытие {parsed.symbol}.")
             elif parsed.action == "CLOSE_PARTIAL":
                 percent = float(parsed.close_value or 50)
@@ -398,7 +494,10 @@ class BybitTrader:
         return payload
 
     async def _instrument_busy(self, symbol: str) -> bool:
-        positions = await self.positions()
+        loaded = await self._load_positions()
+        if loaded is None:
+            return True
+        positions = loaded
         trades = await db.list_open_trades()
         orders: list[dict[str, Any]] = []
         settings = await db.public_settings()
@@ -547,11 +646,19 @@ class BybitTrader:
                 continue
             details = dict(trade.get("details") or {})
             details["closed_manually"] = True
-            pnl = float(result.get("pnl") or 0)
-            status = "closed_win" if pnl >= 0 else "closed_loss"
-            await db.update_trade_status(trade["trade_id"], status, details)
-            await db.db.execute("UPDATE trades SET pnl = ? WHERE trade_id = ?", (pnl, trade["trade_id"]))
-            await db.db.commit()
+            realized = await self._await_closed_match(trade)
+            if realized is not None:
+                pnl = float(realized["pnl"])
+                details["pnl_source"] = "bybit_closed"
+                details["closed_pnl_ids"] = realized["ids"]
+                closed_at = realized["closed_at"]
+            else:
+                pnl = float(result.get("pnl") or 0)
+                details["pnl_source"] = "unrealised_fallback"
+                closed_at = utc_now()
+            status = closed_trade_status(pnl)
+            details["pnl"] = pnl
+            await db.save_closed_trade(trade["trade_id"], status, pnl, details, closed_at)
             if trade.get("signal_id"):
                 await db.update_signal_status(str(trade["signal_id"]), status)
         await hub.emit_log("INFO", f"Bybit: позиция {symbol} закрыта вручную.")
@@ -711,7 +818,14 @@ class BybitTrader:
         if not settings["bybit_connected"]:
             return
         async with self._lock:
-            positions = {item["symbol"]: item for item in await self.positions()}
+            loaded = await self._load_positions()
+            if loaded is None:
+                return
+            if await self._reconcile_closed_trades():
+                stats = await db.dashboard_stats()
+                stats["open_positions"] = len(loaded)
+                await hub.broadcast("stats", stats)
+            positions = {item["symbol"]: item for item in loaded}
             trades = await db.list_open_trades()
             changed = False
             for trade in trades:
@@ -727,6 +841,13 @@ class BybitTrader:
                         await db.update_signal_status(str(trade["signal_id"]), "executed")
                     changed = True
                     continue
+                if trade.get("status") == "pending" and pos is None:
+                    if await self._pending_order_still_open(symbol):
+                        continue
+                    closed = await self._finalize_closed_trade(trade, details)
+                    if closed:
+                        changed = True
+                    continue
                 if (
                     trade.get("status") in {"executed", "breakeven"}
                     and pos
@@ -738,16 +859,9 @@ class BybitTrader:
                     changed = True
                     continue
                 if trade.get("status") in {"executed", "breakeven"} and pos is None:
-                    pnl = await self._closed_pnl(symbol)
-                    status = "closed_win" if pnl >= 0 else "closed_loss"
-                    details["pnl"] = pnl
-                    await db.update_trade_status(trade["trade_id"], status, details)
-                    await db.db.execute("UPDATE trades SET pnl = ? WHERE trade_id = ?", (pnl, trade["trade_id"]))
-                    await db.db.commit()
-                    if trade.get("signal_id"):
-                        await db.update_signal_status(str(trade["signal_id"]), status)
-                    await hub.emit_log("INFO", f"Bybit: позиция {symbol} закрыта, PnL {pnl:.4f} USDT.")
-                    changed = True
+                    closed = await self._finalize_closed_trade(trade, details)
+                    if closed:
+                        changed = True
                     continue
                 if (
                     settings["breakeven_enabled"]
@@ -792,22 +906,152 @@ class BybitTrader:
         )
         await self._modify_stops(parsed, settings)
 
-    async def _closed_pnl(self, symbol: str) -> float:
+    async def _pending_order_still_open(self, symbol: str) -> bool:
         try:
             key, secret, demo = await self._creds()
-            return await asyncio.to_thread(self._closed_pnl_sync, key, secret, demo, symbol)
-        except Exception:
-            return 0.0
+            orders = await asyncio.to_thread(self._fetch_open_orders, key, secret, demo, symbol)
+        except Exception as exc:
+            log.warning("Не удалось проверить лимит %s: %s", symbol, exc)
+            return True
+        return bool(orders)
 
-    def _closed_pnl_sync(self, key: str, secret: str, demo: bool, symbol: str) -> float:
+    async def _finalize_closed_trade(self, trade: dict[str, Any], details: dict[str, Any]) -> bool:
+        matched = await self._match_trade_closed_pnl(trade)
+        symbol = str(trade.get("symbol") or "")
+        trade_id = str(trade.get("trade_id") or "")
+        if matched is None:
+            if trade_id and trade_id not in self._pnl_wait_logged:
+                self._pnl_wait_logged.add(trade_id)
+                await hub.emit_log(
+                    "INFO",
+                    f"Bybit: позиция {symbol} закрыта на бирже, ждём итоговый PnL.",
+                )
+            return False
+        self._pnl_wait_logged.discard(trade_id)
+        pnl = float(matched["pnl"])
+        status = closed_trade_status(pnl)
+        details["pnl"] = pnl
+        details["pnl_source"] = "bybit_closed"
+        details["closed_pnl_ids"] = matched["ids"]
+        await db.save_closed_trade(trade_id, status, pnl, details, matched["closed_at"])
+        if trade.get("signal_id"):
+            await db.update_signal_status(str(trade["signal_id"]), status)
+        await hub.emit_log("INFO", f"Bybit: позиция {symbol} закрыта, PnL {pnl:.4f} USDT.")
+        return True
+
+    async def _reconcile_closed_trades(self) -> bool:
+        now = time.monotonic()
+        if self._last_reconcile_at and now - self._last_reconcile_at < 30:
+            return False
+        self._last_reconcile_at = now
+        trades = await db.list_trades()
+        by_symbol: dict[str, list[dict[str, Any]]] = {}
+        for trade in trades:
+            if (trade.get("details") or {}).get("stub"):
+                continue
+            symbol = str(trade.get("symbol") or "")
+            if not symbol:
+                continue
+            by_symbol.setdefault(symbol, []).append(trade)
+        changed = False
+        for symbol, items in by_symbol.items():
+            items.sort(key=lambda item: str(item.get("created_at") or ""))
+            try:
+                rows = await self._closed_pnl_rows(symbol)
+            except Exception as exc:
+                log.warning("Не удалось сверить PnL %s: %s", symbol, exc)
+                continue
+            used: set[str] = set()
+            for index, trade in enumerate(items):
+                if str(trade.get("status") or "") not in _CLOSED_STATUSES:
+                    continue
+                details = dict(trade.get("details") or {})
+                until_ms = None
+                if index + 1 < len(items):
+                    until_ms = stamp_to_ms(str(items[index + 1].get("created_at") or "")) or None
+                matched = match_closed_pnl(
+                    rows,
+                    since_ms=max(0, stamp_to_ms(str(trade.get("created_at") or "")) - 5_000),
+                    until_ms=until_ms,
+                    qty=float(trade.get("qty") or 0) or None,
+                    used_ids=used,
+                )
+                if matched is None:
+                    continue
+                used.update(matched["ids"])
+                pnl = float(matched["pnl"])
+                status = closed_trade_status(pnl)
+                already = (
+                    details.get("pnl_source") == "bybit_closed"
+                    and abs(float(trade.get("pnl") or 0) - pnl) < 1e-8
+                    and str(trade.get("status") or "") == status
+                    and str(trade.get("closed_at") or "") == str(matched["closed_at"])
+                )
+                if already:
+                    continue
+                details["pnl"] = pnl
+                details["pnl_source"] = "bybit_closed"
+                details["closed_pnl_ids"] = matched["ids"]
+                await db.save_closed_trade(trade["trade_id"], status, pnl, details, matched["closed_at"])
+                if trade.get("signal_id"):
+                    await db.update_signal_status(str(trade["signal_id"]), status)
+                changed = True
+        if changed:
+            await hub.emit_log("INFO", "Bybit: сверка закрытых сделок обновила PnL.")
+        return changed
+
+    async def _await_closed_match(self, trade: dict[str, Any], attempts: int = 8) -> dict[str, Any] | None:
+        for _ in range(max(1, attempts)):
+            matched = await self._match_trade_closed_pnl(trade)
+            if matched is not None:
+                return matched
+            await asyncio.sleep(0.35)
+        return None
+
+    async def _match_trade_closed_pnl(self, trade: dict[str, Any]) -> dict[str, Any] | None:
+        symbol = str(trade.get("symbol") or "")
+        if not symbol:
+            return None
+        try:
+            rows = await self._closed_pnl_rows(symbol, stamp_to_ms(str(trade.get("created_at") or "")) - 5_000)
+        except Exception as exc:
+            log.warning("Не удалось получить closed PnL %s: %s", symbol, exc)
+            return None
+        used: set[str] = set()
+        for item in await db.list_trades():
+            if str(item.get("trade_id") or "") == str(trade.get("trade_id") or ""):
+                continue
+            if str(item.get("symbol") or "") != symbol:
+                continue
+            for order_id in (item.get("details") or {}).get("closed_pnl_ids") or []:
+                if order_id:
+                    used.add(str(order_id))
+        return match_closed_pnl(
+            rows,
+            since_ms=max(0, stamp_to_ms(str(trade.get("created_at") or "")) - 5_000),
+            qty=float(trade.get("qty") or 0) or None,
+            used_ids=used,
+        )
+
+    async def _closed_pnl_rows(self, symbol: str, start_ms: int | None = None) -> list[dict[str, Any]]:
+        key, secret, demo = await self._creds()
+        return await asyncio.to_thread(self._closed_pnl_rows_sync, key, secret, demo, symbol, start_ms)
+
+    def _closed_pnl_rows_sync(
+        self,
+        key: str,
+        secret: str,
+        demo: bool,
+        symbol: str,
+        start_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
         client = self._client(key, secret, demo)
-        response = client.get_closed_pnl(category="linear", symbol=symbol, limit=1)
-        if int(response.get("retCode", -1)) != 0:
-            return 0.0
-        rows = ((response.get("result") or {}).get("list") or [])
-        if not rows:
-            return 0.0
-        return float(rows[0].get("closedPnl") or 0)
+        params: dict[str, Any] = {"category": "linear", "symbol": symbol, "limit": 100}
+        if start_ms and start_ms > 0:
+            params["startTime"] = int(start_ms)
+        response = client.get_closed_pnl(**params)
+        result = self._ok(response, "Closed PnL")
+        return list(result.get("list") or [])
 
 
 bybit_trader = BybitTrader()
